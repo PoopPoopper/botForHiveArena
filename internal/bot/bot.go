@@ -14,6 +14,122 @@ type detourEntry struct {
 	hasFlower bool
 }
 
+// botPolicy centralizes player-count-aware strategy parameters so 2P zero-sum play
+// and 3P/4P+ free-for-all play share one codebase while adapting macro pacing,
+// regrowth seed warfare, and combat aggression cleanly.
+type botPolicy struct {
+	isSolo                  bool
+	is2P                    bool
+	isFFA                   bool
+	minBeesSecondHive       int
+	minBeesThirdPlusHive    int
+	maxTargetHives          int
+	richnessHiveDivisor     float64
+	hardBeeCap              int
+	enemySeedDenyMaxOppDist int
+	enemySeedDenyMinOwnDist int
+	campRegrowWindow        uint
+	campEnemyGuardRadius    int
+	stealBaseVal            float64
+	stealDepositBonus       float64
+	interceptMaxChase       int
+	interceptMaxHome        int
+	interceptSwingNum       float64
+	allowIdleEnemyHarass    bool
+}
+
+func policyForGame(numPlayers int) botPolicy {
+	switch {
+	case numPlayers <= 1:
+		return botPolicy{
+			isSolo:                  true,
+			minBeesSecondHive:       5,
+			minBeesThirdPlusHive:    5,
+			maxTargetHives:          3,
+			richnessHiveDivisor:     4.5,
+			hardBeeCap:              12,
+			enemySeedDenyMaxOppDist: 0,
+			enemySeedDenyMinOwnDist: infDist,
+			campRegrowWindow:        4,
+			campEnemyGuardRadius:    0,
+			stealBaseVal:            180.0,
+			stealDepositBonus:       45.0,
+			interceptMaxChase:       3,
+			interceptMaxHome:        7,
+			interceptSwingNum:       260.0,
+			allowIdleEnemyHarass:    false,
+		}
+	case numPlayers == 2:
+		return botPolicy{
+			is2P:                    true,
+			minBeesSecondHive:       5,
+			minBeesThirdPlusHive:    9,
+			maxTargetHives:          4,
+			richnessHiveDivisor:     3.2,
+			hardBeeCap:              34,
+			enemySeedDenyMaxOppDist: 4,
+			enemySeedDenyMinOwnDist: 4,
+			campRegrowWindow:        5,
+			campEnemyGuardRadius:    2,
+			stealBaseVal:            190.0,
+			stealDepositBonus:       48.0,
+			interceptMaxChase:       3,
+			interceptMaxHome:        7,
+			interceptSwingNum:       270.0,
+			allowIdleEnemyHarass:    true,
+		}
+	case numPlayers == 3:
+		return botPolicy{
+			isFFA:                   true,
+			minBeesSecondHive:       5,
+			minBeesThirdPlusHive:    9,
+			maxTargetHives:          4,
+			richnessHiveDivisor:     4.0,
+			hardBeeCap:              32,
+			enemySeedDenyMaxOppDist: 3,
+			enemySeedDenyMinOwnDist: 5,
+			campRegrowWindow:        4,
+			campEnemyGuardRadius:    2,
+			stealBaseVal:            165.0,
+			stealDepositBonus:       35.0,
+			interceptMaxChase:       2,
+			interceptMaxHome:        4,
+			interceptSwingNum:       220.0,
+			allowIdleEnemyHarass:    true,
+		}
+	default:
+		return botPolicy{
+			isFFA:                   true,
+			minBeesSecondHive:       5,
+			minBeesThirdPlusHive:    9,
+			maxTargetHives:          5,
+			richnessHiveDivisor:     4.5,
+			hardBeeCap:              24,
+			enemySeedDenyMaxOppDist: 3,
+			enemySeedDenyMinOwnDist: 4,
+			campRegrowWindow:        4,
+			campEnemyGuardRadius:    2,
+			stealBaseVal:            165.0,
+			stealDepositBonus:       35.0,
+			interceptMaxChase:       2,
+			interceptMaxHome:        4,
+			interceptSwingNum:       220.0,
+			allowIdleEnemyHarass:    true,
+		}
+	}
+}
+
+func (p botPolicy) minBeesForNextHive(ownHiveCount int) int {
+	switch {
+	case ownHiveCount <= 1:
+		return p.minBeesSecondHive
+	case ownHiveCount == 2:
+		return p.minBeesThirdPlusHive
+	default:
+		return p.minBeesThirdPlusHive + 4
+	}
+}
+
 // Bot implements a deterministic, fog-of-war-aware Hive Arena strategy with
 // hex BFS pathfinding, regrowth-aware harvesting, 2-ply tactical lookahead,
 // chain-move resolution, and ROI-based spawning/hive expansion.
@@ -143,6 +259,7 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 	distToDeposit := distanceFieldWeighted(b.mem, depositHexes, staticBlocked, enemyWalls, wallStepCost)
 
 	remTurns := remainingTurns(state)
+	pol := policyForGame(state.NumPlayers)
 	stunChance := state.Rules.StunChance
 	if stunChance <= 0 {
 		stunChance = 0.5
@@ -216,12 +333,17 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 		if h := state.Hexes[bee.pos]; h != nil && h.Terrain == arena.TerrainField && h.Resources > 0 {
 			depDist := lookupDist(distToDeposit, bee.pos)
 			fieldTicks := fieldRemainingRegrowthTicks(state, 0, depDist)
-			harv := harvestableAmount(state, b.mem, bee.pos, h.Resources, depDist, fieldTicks, enemyBees, enemyHives)
+			harv := harvestableAmount(state, b.mem, bee.pos, h.Resources, depDist, fieldTicks, ownHives, enemyBees, enemyHives)
 			if harv > 0 && canCompleteHarvestCycle(state, 0, depDist) {
 				harvestScore = 100.0 / float64(depDist+2)
 				if enemyBeeNear(bee.pos, enemyBees, 2) {
 					harvestScore += 18.0
 					isContestedHarvest = true
+				}
+				// In 2P zero-sum, killing an enemy-territory 1-flower regrowth seed is high-value.
+				if pol.is2P && h.Resources == 1 && len(enemyHives) > 0 &&
+					nearestDistance(bee.pos, enemyHives) < nearestDistance(bee.pos, ownHives) {
+					harvestScore += 15.0
 				}
 			}
 		}
@@ -238,7 +360,7 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 		if beeDepDist >= infDist {
 			beeDepDist = 6
 		}
-		hasFreeAdjField := hasFreeAdjacentHarvestableField(state, b.mem, bee.pos, occupied, distToDeposit, enemyBees, enemyHives)
+		hasFreeAdjField := hasFreeAdjacentHarvestableField(state, b.mem, bee.pos, occupied, distToDeposit, ownHives, enemyBees, enemyHives)
 
 		for _, dir := range arena.AllDirections {
 			n := bee.pos.Neighbour(dir)
@@ -324,18 +446,17 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 	availableFlowers := state.PlayerFlowers(playerID) + safePendingDeposits
 
 	// 1C. Proactive forward HIVE expansion when ROI-positive far from existing hives.
-	// Scale target hive count with per-player map richness so crowded 4P/6P sprints stay lean
-	// while rich 36-66 field 2P/3P ladder maps expand smoothly to 3-4 hives.
+	// Scale target hive count with per-player map richness and player-count policy so 2P
+	// zero-sum maps expand early to 3-4 hives (even on 26-36 field maps) while crowded
+	// 4P/6P sprints stay lean.
 	richnessPerPlayer := float64(len(knownFields)+len(frontiers)/3) / float64(max(1, state.NumPlayers))
-	targetHives := min(4, max(2, int(richnessPerPlayer/4.5)))
-	if state.NumPlayers >= 4 {
-		targetHives = min(5, max(2, int(richnessPerPlayer/4.5)))
-	}
+	targetHives := min(pol.maxTargetHives, max(2, int(richnessPerPlayer/pol.richnessHiveDivisor)))
+	minBeesNextHive := pol.minBeesForNextHive(len(ownHives))
 	var newlyBuiltHive arena.Coords
 	hasNewlyBuiltHive := false
 	if ctx.Err() == nil && state.Rules.HiveCost > 0 && availableFlowers >= state.Rules.HiveCost &&
-		len(ownBees) >= 5 && len(ownHives) < targetHives && remTurns > 0 {
-		if hiveBee, ok := pickForwardHiveCandidate(state, ownBees, len(ownHives), targetHives, acted, b.mem, knownFields, frontiers, distToDeposit, staticBlocked, enemyWalls, remTurns, enemyBees, state.Rules); ok {
+		len(ownBees) >= minBeesNextHive && len(ownHives) < targetHives && remTurns > 0 {
+		if hiveBee, ok := pickForwardHiveCandidate(state, ownBees, ownHives, targetHives, acted, b.mem, knownFields, frontiers, distToDeposit, staticBlocked, enemyWalls, remTurns, enemyBees, enemyHives, state.Rules); ok {
 			buildHiveOrder = &arena.Order{
 				Type:   arena.OrderBuildHive,
 				Player: playerID,
@@ -354,19 +475,25 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 		}
 	}
 
-	// If we still want another forward hive on a rich map and can afford it (or are close),
-	// actively select the best reachable TerrainEmpty anchor hex so an empty bee routes there
-	// instead of waiting for accidental placement.
+	// Separate "saving HiveCost for the next profitable forward hive" from "dispatching a
+	// builder bee to stand on the anchor hex": evaluating pickForwardHiveAnchor whenever we
+	// want another hive (not only when availableFlowers+6 >= HiveCost) prevents BeeCost spawns
+	// from repeatedly draining our bank below 10 and stalling Hive #2-#4 for 50+ turns.
 	var hiveAnchor arena.Coords
 	hasHiveAnchor := false
-	if ctx.Err() == nil && !hasNewlyBuiltHive && state.NumPlayers > 1 &&
-		state.Rules.HiveCost > 0 && len(ownBees) >= 5 && len(ownHives) < targetHives &&
-		remTurns >= 160 && availableFlowers+6 >= state.Rules.HiveCost {
+	dispatchHiveBuilder := false
+	minBeesAfterBuild := pol.minBeesForNextHive(len(ownHives))
+	if ctx.Err() == nil && !hasNewlyBuiltHive && !pol.isSolo &&
+		state.Rules.HiveCost > 0 && len(ownBees) >= minBeesAfterBuild && len(ownHives) < targetHives &&
+		remTurns >= 160 {
 		hiveAnchor, hasHiveAnchor = pickForwardHiveAnchor(
-			state, ownBees, len(ownHives), targetHives, acted, b.mem,
+			state, ownBees, ownHives, targetHives, acted, b.mem,
 			knownFields, frontiers, distToDeposit, staticBlocked, enemyWalls,
-			remTurns, enemyBees, state.Rules,
+			remTurns, enemyBees, enemyHives, state.Rules,
 		)
+		if hasHiveAnchor && availableFlowers+8 >= state.Rules.HiveCost {
+			dispatchHiveBuilder = true
+		}
 	}
 
 	// 2. Assign targets to remaining unacted empty bees (harvestable fields & carrying-enemy
@@ -401,15 +528,17 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 		frontiers,
 		distToDeposit,
 		staticBlocked,
+		ownHives,
 		enemyBees,
 		enemyHives,
 		carrierAttackers,
 		hiveAnchor,
-		hasHiveAnchor,
+		dispatchHiveBuilder,
 		state,
 		playerID,
 		remTurns,
 		stunChance,
+		pol,
 	)
 
 	// Build exact shortest-path distance fields for each distinct assigned target so
@@ -643,11 +772,11 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 						dest, bee.hasFlower, goal, hasGoal,
 						b.mem, state, distToDeposit, targetDistFields, enemyBees, stationary, stunChance,
 					)
-					// Mild anti-oscillation hysteresis: discourage bouncing directly back onto last turn's
-					// origin hex on equal-distance ties while still allowing genuine progress (+20) or threat evasion (+24).
+					// Anti-oscillation hysteresis: discourage bouncing directly back onto last turn's
+					// origin hex on minor ties while still allowing genuine progress (+20) or threat evasion (+24).
 					if len(b.lastMoveFrom) > 0 {
 						if prev, ok := b.lastMoveFrom[bee.pos]; ok && prev.from == dest && prev.hasFlower == bee.hasFlower {
-							sc -= 3.0
+							sc -= 5.0
 						}
 					}
 					if sc > bestScore+1e-6 {
@@ -1081,6 +1210,62 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 		}
 	}
 
+	// Free idle-bee harassment: any remaining unacted, unmoved empty bee (e.g., camped on a
+	// preserved 1-flower regrowth seed or momentarily idle with no improving move) attacks an
+	// adjacent enemy bee at zero opportunity cost (without dogpiling an already-attacked empty enemy).
+	if pol.allowIdleEnemyHarass && len(enemyBees) > 0 {
+		for _, bee := range movers {
+			if ctx.Err() != nil {
+				break
+			}
+			if moved[bee.pos] || acted[bee.pos] || bee.hasFlower {
+				continue
+			}
+			var bestDir arena.Direction
+			var bestTarget arena.Coords
+			bestVal := -1.0
+			bestIsCarrier := false
+			for _, dir := range arena.AllDirections {
+				n := bee.pos.Neighbour(dir)
+				nh := state.Hexes[n]
+				if nh == nil || nh.Entity == nil || nh.Entity.Player == playerID || nh.Entity.Type != arena.EntityBee {
+					continue
+				}
+				if !nh.Entity.HasFlower && emptyEnemyAttackers[n] > 0 {
+					continue
+				}
+				val := 10.0
+				if nh.Entity.HasFlower {
+					val = 100.0
+				} else if nh.Terrain == arena.TerrainField && nh.Resources > 0 {
+					val = 30.0
+				}
+				if val > bestVal {
+					bestVal = val
+					bestDir = dir
+					bestTarget = n
+					bestIsCarrier = nh.Entity.HasFlower
+				}
+			}
+			if bestVal > 0 {
+				tacticalAttackOrders = append(tacticalAttackOrders, scoredOrder{
+					order: &arena.Order{
+						Type:      arena.OrderAttack,
+						Player:    playerID,
+						Coords:    bee.pos,
+						Direction: bestDir,
+					},
+					score: bestVal,
+				})
+				if !bestIsCarrier {
+					emptyEnemyAttackers[bestTarget]++
+				}
+				moved[bee.pos] = true
+				stationary[bee.pos] = true
+			}
+		}
+	}
+
 	// Classify move urgency for round-by-round priority ordering and propagate urgency bottom-up
 	// along chain prerequisites so leading bees always vacate before urgent followers.
 	for i := range plannedMoves {
@@ -1120,12 +1305,24 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 	sortMoves(contestedMoves)
 
 	// 4. Economic SPAWN evaluation onto hexes that are currently empty AND not reserved by any move.
-	// When a profitable forward hive site is targeted and we already have a working squad (>=6 bees),
-	// briefly reserve HiveCost so we build our 2nd/3rd/4th hives promptly instead of spending every
-	// 6 flowers at the home hive.
+	// In 2P/3P, once we reach the minimum squad size for the next profitable forward hive,
+	// reserve HiveCost so BeeCost spawns cannot repeatedly drain the bank and stall expansion.
+	// In crowded 4P/6P sprints, only engage hiveReserve once we already have >= 7 bees or
+	// >= HiveCost-8 flowers so we never fall behind 5 opponents in the opening rush.
 	hiveReserve := uint(0)
-	if hasHiveAnchor && len(ownBees) >= 6 && state.Rules.HiveCost > 0 {
-		hiveReserve = state.Rules.HiveCost
+	if hasHiveAnchor && len(ownBees) >= minBeesAfterBuild && state.Rules.HiveCost > 0 {
+		switch {
+		case pol.is2P:
+			hiveReserve = state.Rules.HiveCost
+		case state.NumPlayers == 3:
+			if len(ownBees) >= minBeesAfterBuild+1 || availableFlowers+6 >= state.Rules.HiveCost {
+				hiveReserve = state.Rules.HiveCost
+			}
+		default:
+			if len(ownBees) >= minBeesAfterBuild+2 || availableFlowers+6 >= state.Rules.HiveCost {
+				hiveReserve = state.Rules.HiveCost
+			}
+		}
 	}
 	spawnFlowers := uint(0)
 	if availableFlowers > hiveReserve {
@@ -1133,7 +1330,7 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 	}
 	// Newly spawned bees execute a same-turn FORAGE (if on a harvestable field) or a valid
 	// same-turn MOVE into an unoccupied, unreserved walkable hex (per GAME_SPEC.md).
-	if ctx.Err() == nil && shouldSpawnBee(state, b.mem, len(ownBees), len(ownHives), knownFields, frontiers, distToDeposit, enemyBees, spawnFlowers, remTurns) {
+	if ctx.Err() == nil && shouldSpawnBee(state, b.mem, len(ownBees), ownHives, enemyHives, knownFields, frontiers, distToDeposit, enemyBees, spawnFlowers, remTurns, pol) {
 		beeCost := state.Rules.BeeCost
 		curBees := len(ownBees)
 		for _, hivePos := range ownHives {
@@ -1147,7 +1344,7 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 			if beeCost == 0 || spawnFlowers < beeCost {
 				break
 			}
-			if !shouldSpawnBee(state, b.mem, curBees, len(ownHives), knownFields, frontiers, distToDeposit, enemyBees, spawnFlowers, remTurns) {
+			if !shouldSpawnBee(state, b.mem, curBees, ownHives, enemyHives, knownFields, frontiers, distToDeposit, enemyBees, spawnFlowers, remTurns, pol) {
 				break
 			}
 			dir, spawnPos, ok := pickBestSpawnNeighbor(state, b.mem, hivePos, occupied, reservedDest, knownFields, frontiers)
@@ -1176,7 +1373,7 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 				spawnFieldTicks := fieldRemainingRegrowthTicks(state, 0, spawnDepDist)
 				if dh := state.Hexes[spawnPos]; dh != nil && dh.Terrain == arena.TerrainField &&
 					canCompleteHarvestCycle(state, 0, spawnDepDist) &&
-					harvestableAmount(state, b.mem, spawnPos, dh.Resources, spawnDepDist, spawnFieldTicks, enemyBees, enemyHives) > 0 {
+					harvestableAmount(state, b.mem, spawnPos, dh.Resources, spawnDepDist, spawnFieldTicks, ownHives, enemyBees, enemyHives) > 0 {
 					batch.followUp = &arena.Order{
 						Type:   arena.OrderForage,
 						Player: playerID,
@@ -1185,7 +1382,7 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 				} else if moveDir, moveDest, canMove := pickSpawnedBeeMove(
 					spawnPos, state, b.mem, occupied, reservedDest, staticBlocked, enemyWalls,
 					wallStepCost, knownFields, frontiers, distToDeposit, targetDistFields,
-					enemyBees, enemyHives, stationary, stunChance,
+					ownHives, enemyBees, enemyHives, stationary, stunChance,
 				); canMove {
 					batch.followUp = &arena.Order{
 						Type:      arena.OrderMove,
@@ -1416,7 +1613,7 @@ func (b *Bot) DecideFast(state *arena.GameState, playerID int) []*arena.Order {
 			}
 			fieldTicks := fieldRemainingRegrowthTicks(state, 0, depDist)
 			if (len(ownHives) == 0 || canCompleteHarvestCycle(state, 0, depDist)) &&
-				harvestableAmount(state, b.mem, bee.pos, h.Resources, depDist, fieldTicks, enemyBees, enemyHives) > 0 {
+				harvestableAmount(state, b.mem, bee.pos, h.Resources, depDist, fieldTicks, ownHives, enemyBees, enemyHives) > 0 {
 				orders = append(orders, &arena.Order{Type: arena.OrderForage, Player: playerID, Coords: bee.pos})
 				acted[bee.pos] = true
 				continue
@@ -1594,12 +1791,13 @@ func canEnemyClaimSeedBeforeRegrow(
 }
 
 // isEnemyScorchedEarth reports whether opponents in this match are empirically observed to be
-// destroying regrowth fields to 0 flowers (as opposed to regrowth-preserving lobbies).
-func isEnemyScorchedEarth(state *arena.GameState, mem *mapMemory) bool {
+// destroying own-side or neutral regrowth fields to 0 flowers (ignoring enemy-side fields we
+// intentionally denied ourselves).
+func isEnemyScorchedEarth(state *arena.GameState, mem *mapMemory, ownHives, enemyHives []arena.Coords) bool {
 	if state == nil || state.NumPlayers <= 1 || mem == nil {
 		return false
 	}
-	_, dead, ratio := mem.fieldSurvivalStats()
+	_, dead, ratio := mem.territoryFieldSurvivalStats(ownHives, enemyHives)
 	if state.NumPlayers >= 4 {
 		return dead >= 2 && ratio < 0.90
 	}
@@ -1613,6 +1811,7 @@ func harvestableAmount(
 	resources uint,
 	depDist int,
 	fieldRegrowTicks uint,
+	ownHives []arena.Coords,
 	enemyBees []enemyBeeInfo,
 	enemyHives []arena.Coords,
 ) uint {
@@ -1627,28 +1826,42 @@ func harvestableAmount(
 		return resources - 1
 	}
 	// resources == 1 and fieldRegrowTicks > 0:
-	// Default: strictly preserve 1-flower regrowth seeds across our territory and mid-map so fields
-	// keep regrowing +1 every RegrowInterval for hundreds of turns.
-	// Harvest a 1-flower seed early only when:
-	//  1. It sits deep in enemy home territory (far from our hives, close to an enemy hive)
-	//     where we will not own its future regrowth anyway (deny the opponent's seed);
-	//  2. Only 1 single regrowth tick remains and a nearby enemy can claim it before that tick; OR
-	//  3. Opponents in this match are empirically killing seeds (scorched-earth lobby) AND the
-	//     seed lies in contested territory with an empty enemy poised to take it before regrowth.
-	if len(enemyHives) > 0 && depDist >= 5 && nearestDistance(pos, enemyHives) <= 2 {
+	// Asymmetric seed warfare:
+	//  1. Deny enemy-territory seeds (strictly closer to an enemy hive than our own hives,
+	//     and outside our home deposit zone): in 2P zero-sum play, killing an opponent's
+	//     regrowth seed yields +1 now and denies 15-20 future flowers from our sole opponent.
+	//  2. On the final regrowth tick, claim a 1-flower seed if a nearby enemy can take it first.
+	//  3. In a genuinely scorched-earth lobby (measured on own/neutral fields, never triggered
+	//     by our own enemy-seed kills), harvest contested mid-map seeds when an empty enemy is
+	//     poised to kill them before regrowth — while STILL protecting our own home-territory seeds.
+	pol := policyForGame(0)
+	if state != nil {
+		pol = policyForGame(state.NumPlayers)
+	}
+	dOwn := depDist + 1
+	if len(ownHives) > 0 {
+		dOwn = nearestDistance(pos, ownHives)
+	}
+	dOpp := infDist
+	if len(enemyHives) > 0 {
+		dOpp = nearestDistance(pos, enemyHives)
+	}
+
+	if len(enemyHives) > 0 && dOpp < dOwn && dOwn >= pol.enemySeedDenyMinOwnDist && dOpp <= pol.enemySeedDenyMaxOppDist {
 		return 1
 	}
 	if fieldRegrowTicks == 1 && canEnemyClaimSeedBeforeRegrow(state, pos, enemyBees, enemyHives) {
 		return 1
 	}
-	if isEnemyScorchedEarth(state, mem) {
+	if isEnemyScorchedEarth(state, mem, ownHives, enemyHives) {
+		isStrictlyOwnHome := depDist <= 2 || (len(enemyHives) > 0 && dOwn <= 3 && dOwn < dOpp)
 		minContestedDep := 3
 		maxEnemyDist := 2
 		if state != nil && state.NumPlayers >= 4 {
 			minContestedDep = 2
 			maxEnemyDist = 3
 		}
-		if depDist >= minContestedDep && canEnemyClaimSeedBeforeRegrowWithin(state, pos, enemyBees, maxEnemyDist) {
+		if !isStrictlyOwnHome && depDist >= minContestedDep && canEnemyClaimSeedBeforeRegrowWithin(state, pos, enemyBees, maxEnemyDist) {
 			return 1
 		}
 	}
@@ -1727,9 +1940,11 @@ func scoreFieldTarget(
 	dFH int,
 	state *arena.GameState,
 	mem *mapMemory,
+	ownHives []arena.Coords,
 	enemyBees []enemyBeeInfo,
+	enemyHives []arena.Coords,
 ) float64 {
-	return scoreFieldTargetWithQueue(pos, kh, cap, dBF, dFH, 0, state, mem, enemyBees)
+	return scoreFieldTargetWithQueue(pos, kh, cap, dBF, dFH, 0, state, mem, ownHives, enemyBees, enemyHives)
 }
 
 func scoreFieldTargetWithQueue(
@@ -1741,12 +1956,24 @@ func scoreFieldTargetWithQueue(
 	queueTurns int,
 	state *arena.GameState,
 	mem *mapMemory,
+	ownHives []arena.Coords,
 	enemyBees []enemyBeeInfo,
+	enemyHives []arena.Coords,
 ) float64 {
 	cycle := dBF + 1 + dFH + 1 + queueTurns
 	base := 120.0/float64(max(1, cycle)) + float64(min(cap, 8))*2.0
 	if enemyBeeNear(pos, enemyBees, 3) {
 		base += 12.0
+	}
+	// In 2P zero-sum play, raiding an exposed enemy-territory 1-flower regrowth seed when
+	// already nearby (dBF <= 4) denies 15+ future flowers from our sole opponent.
+	if state != nil && state.NumPlayers == 2 && kh.resources == 1 && dBF <= 4 &&
+		len(enemyHives) > 0 && len(ownHives) > 0 {
+		dOwn := nearestDistance(pos, ownHives)
+		dOpp := nearestDistance(pos, enemyHives)
+		if dOpp < dOwn && dOwn >= 4 && dOpp <= 5 {
+			base += 10.0
+		}
 	}
 	conf, penalty := fieldStalenessAdjustment(pos, kh, dBF, state, mem)
 	return base*conf - penalty
@@ -1814,6 +2041,7 @@ func assignEmptyBeeTargets(
 	frontiers []arena.Coords,
 	distToDeposit map[arena.Coords]int,
 	staticBlocked map[arena.Coords]bool,
+	ownHives []arena.Coords,
 	enemyBees []enemyBeeInfo,
 	enemyHives []arena.Coords,
 	carrierAttackers map[arena.Coords]int,
@@ -1823,6 +2051,7 @@ func assignEmptyBeeTargets(
 	playerID int,
 	remTurns uint,
 	stunChance float64,
+	pol botPolicy,
 ) (map[arena.Coords]arena.Coords, map[arena.Coords]bool) {
 	assigned := make(map[arena.Coords]arena.Coords, len(bees))
 	interceptBees := make(map[arena.Coords]bool)
@@ -1866,7 +2095,7 @@ func assignEmptyBeeTargets(
 			continue
 		}
 		fieldTicks := fieldRemainingRegrowthTicks(state, minTravel, dFH)
-		harv := harvestableAmount(state, mem, f, kh.resources, dFH, fieldTicks, enemyBees, enemyHives)
+		harv := harvestableAmount(state, mem, f, kh.resources, dFH, fieldTicks, ownHives, enemyBees, enemyHives)
 		if harv > 0 {
 			fieldCap[f] = int(harv)
 			activeFields = append(activeFields, f)
@@ -1875,10 +2104,56 @@ func assignEmptyBeeTargets(
 		}
 	}
 
+	isOwnTerritoryField := func(pos arena.Coords) bool {
+		if len(enemyHives) == 0 || len(ownHives) == 0 {
+			return lookupDist(distToDeposit, pos) <= 4
+		}
+		return nearestDistance(pos, ownHives) <= nearestDistance(pos, enemyHives)
+	}
+
+	// Early-game scouting: ONLY when map discovery is genuinely blind (< 8 known fields total)
+	// and we have >= 4 unacted empty bees before turn 60, dedicate 1 bee closest to a frontier so
+	// we locate mid-map clusters quickly without sacrificing opening harvest tempo in 3P/4P/6P.
+	if state.NumPlayers > 1 && state.Turn < 60 && len(frontiers) > 0 && len(bees) >= 4 &&
+		len(knownFields) < 8 {
+		bestScoutDist := infDist
+		var bestScoutBee, bestScoutGoal arena.Coords
+		foundScout := false
+		for _, bee := range bees {
+			if _, ok := assigned[bee.pos]; ok {
+				continue
+			}
+			if fieldCap[bee.pos] > 0 {
+				continue
+			}
+			paths, hasPaths := beeBFS[bee.pos]
+			for _, fr := range frontiers {
+				d := bee.pos.Distance(fr)
+				if hasPaths {
+					d = paths.distance(fr)
+				}
+				if d >= infDist {
+					continue
+				}
+				if !foundScout || d < bestScoutDist ||
+					(d == bestScoutDist && (compareCoords(bee.pos, bestScoutBee) < 0 ||
+						(bee.pos == bestScoutBee && compareCoords(fr, bestScoutGoal) < 0))) {
+					foundScout = true
+					bestScoutDist = d
+					bestScoutBee = bee.pos
+					bestScoutGoal = fr
+				}
+			}
+		}
+		if foundScout {
+			assigned[bestScoutBee] = bestScoutGoal
+		}
+	}
+
 	// Active regrowth seed ranching / guarding:
 	// If an empty bee is already standing on a preserved 1-flower seed near one of our hives,
-	// keep it camped on that hex when regrowth is imminent (<= 4 turns) OR an enemy is nearby
-	// threatening to step onto and kill the seed (unless a rich adjacent harvest is free).
+	// keep it camped on that hex when regrowth is imminent, an enemy threatens the seed, or
+	// (in 2P zero-sum) the seed is in our territory and no nearby open active field exists.
 	preservedSet := make(map[arena.Coords]bool, len(preservedFields))
 	for _, pf := range preservedFields {
 		preservedSet[pf] = true
@@ -1892,22 +2167,60 @@ func assignEmptyBeeTargets(
 		if dFH > 5 {
 			continue
 		}
-		imminentRegrow := state.Rules.RegrowInterval > 0 && turnsToRegrow > 0 && turnsToRegrow <= 4
-		guardHomeSeed := dFH <= 4 && enemyBeeNear(bee.pos, enemyBees, 2)
+		ownSeed := isOwnTerritoryField(bee.pos)
+		imminentRegrow := state.Rules.RegrowInterval > 0 && turnsToRegrow > 0 && turnsToRegrow <= pol.campRegrowWindow
+		guardHomeSeed := ownSeed && dFH <= 3 && pol.campEnemyGuardRadius > 0 && enemyBeeNear(bee.pos, enemyBees, 2)
+
 		if !imminentRegrow && !guardHomeSeed {
 			continue
 		}
 		hasAdjacentRichField := false
-		for _, n := range bee.pos.Neighbours() {
-			if fieldCap[n] >= 2 {
-				if nh := state.Hexes[n]; nh != nil && nh.Entity == nil {
-					hasAdjacentRichField = true
-					break
+		if !guardHomeSeed {
+			for _, n := range bee.pos.Neighbours() {
+				if fieldCap[n] >= 2 {
+					if nh := state.Hexes[n]; nh != nil && nh.Entity == nil {
+						hasAdjacentRichField = true
+						break
+					}
 				}
 			}
 		}
 		if !hasAdjacentRichField {
 			assigned[bee.pos] = bee.pos
+		}
+	}
+
+	// Proactive 2P home-seed rescue: when no close rich field is competing, if an unguarded
+	// own-territory 1-flower seed near our hive has an enemy bee within 2 hexes, dispatch an
+	// adjacent empty bee (d == 1) to occupy and protect it before the opponent kills the seed.
+	if pol.is2P && len(preservedFields) > 0 && len(enemyBees) > 0 {
+		for _, pf := range preservedFields {
+			dFH := lookupDist(distToDeposit, pf)
+			if dFH > 3 || !isOwnTerritoryField(pf) {
+				continue
+			}
+			if h := state.Hexes[pf]; h != nil && h.Entity != nil {
+				continue
+			}
+			if !enemyBeeNear(pf, enemyBees, 2) {
+				continue
+			}
+			var guardBee arena.Coords
+			foundGuard := false
+			for _, bee := range bees {
+				if _, ok := assigned[bee.pos]; ok {
+					continue
+				}
+				if bee.pos.Distance(pf) == 1 && fieldCap[bee.pos] == 0 {
+					if !foundGuard || compareCoords(bee.pos, guardBee) < 0 {
+						guardBee = bee.pos
+						foundGuard = true
+					}
+				}
+			}
+			if foundGuard {
+				assigned[guardBee] = pf
+			}
 		}
 	}
 
@@ -1983,7 +2296,7 @@ func assignEmptyBeeTargets(
 					queueTurns += 3
 				}
 				kh := mem.known[f]
-				sc := scoreFieldTargetWithQueue(f, kh, fieldCap[f], dBF, dFH, queueTurns, state, mem, enemyBees)
+				sc := scoreFieldTargetWithQueue(f, kh, fieldCap[f], dBF, dFH, queueTurns, state, mem, ownHives, enemyBees, enemyHives)
 				if sc <= 0 {
 					continue
 				}
@@ -2115,7 +2428,7 @@ func assignEmptyBeeTargets(
 					continue
 				}
 				kh := mem.known[f]
-				sc := scoreFieldTargetWithQueue(f, kh, fieldCap[f], dBF, dFH, fieldLoad[f]*3, state, mem, enemyBees)
+				sc := scoreFieldTargetWithQueue(f, kh, fieldCap[f], dBF, dFH, fieldLoad[f]*3, state, mem, ownHives, enemyBees, enemyHives)
 				stalePairs = append(stalePairs, targetPair{beeIdx: i, goal: f, score: sc})
 			}
 		}
@@ -2259,10 +2572,13 @@ func assignEmptyBeeTargets(
 				if !canCompleteHarvestCycle(state, d, dFH) {
 					continue
 				}
-				// Strongly favor short travel + short deposit lane, plus guarding contested home seeds.
+				// Strongly favor own-territory seeds, short travel + short deposit lane, plus guarding contested home seeds.
 				sc := -2.0*float64(d) - 1.5*float64(dFH)
+				if isOwnTerritoryField(pf) {
+					sc += 12.0
+				}
 				if dFH <= 4 && enemyBeeNear(pf, enemyBees, 3) {
-					sc += 6.0
+					sc += 8.0
 				}
 				if !found || sc > bestScore || (sc == bestScore && compareCoords(pf, bestField) < 0) {
 					bestScore = sc
@@ -2437,12 +2753,12 @@ func evalCarrierStealAttack(
 
 	// 2P flower steal is a +2 relative swing; in FFA denying one opponent is worth slightly less
 	// relative to uninvolved players who keep harvesting uncontested.
-	baseVal := 180.0
-	depositBonus := 45.0
-	if isFFA {
-		baseVal = 165.0
-		depositBonus = 35.0
+	pol := policyForGame(0)
+	if state != nil {
+		pol = policyForGame(state.NumPlayers)
 	}
+	baseVal := pol.stealBaseVal
+	depositBonus := pol.stealDepositBonus
 
 	sc := stunChance * (baseVal / float64(beeDepDist+2))
 	if isAboutToDeposit {
@@ -2601,13 +2917,13 @@ func evalCarrierIntercept(
 	remTurns uint,
 	stunChance float64,
 ) (float64, bool) {
-	isFFA := state != nil && state.NumPlayers > 2
-	maxChase := 3
-	maxHome := 7
-	if isFFA {
-		maxChase = 2
-		maxHome = 4
+	pol := policyForGame(0)
+	if state != nil {
+		pol = policyForGame(state.NumPlayers)
 	}
+	isFFA := pol.isFFA
+	maxChase := pol.interceptMaxChase
+	maxHome := pol.interceptMaxHome
 	if dBI <= 0 || dBI > maxChase {
 		return 0, false
 	}
@@ -2666,6 +2982,8 @@ func evalCarrierIntercept(
 		catchProb = 0.68
 	case 3:
 		catchProb = 0.45
+	case 4:
+		catchProb = 0.34
 	}
 	if dBI >= 2 && countOpenEscapeNeighbors(state, enemyPos) >= 4 {
 		catchProb *= 0.85
@@ -2678,10 +2996,7 @@ func evalCarrierIntercept(
 	}
 
 	// Apples-to-apples expected value vs scoreFieldTargetWithQueue (charging full dHome return).
-	swingNum := 260.0
-	if isFFA {
-		swingNum = 220.0
-	}
+	swingNum := pol.interceptSwingNum
 	sc := stunChance * catchProb * depositRaceFactor * (swingNum / float64(max(1, cycle)))
 
 	// Close-range opportunistic bonus when intercepting near our own hive / harvest lane.
@@ -2716,6 +3031,7 @@ func hasFreeAdjacentHarvestableField(
 	pos arena.Coords,
 	occupied map[arena.Coords]bool,
 	distToDeposit map[arena.Coords]int,
+	ownHives []arena.Coords,
 	enemyBees []enemyBeeInfo,
 	enemyHives []arena.Coords,
 ) bool {
@@ -2727,7 +3043,7 @@ func hasFreeAdjacentHarvestableField(
 			depDist := lookupDist(distToDeposit, n)
 			fieldTicks := fieldRemainingRegrowthTicks(state, 1, depDist)
 			if canCompleteHarvestCycle(state, 1, depDist) &&
-				harvestableAmount(state, mem, n, nh.Resources, depDist, fieldTicks, enemyBees, enemyHives) > 0 {
+				harvestableAmount(state, mem, n, nh.Resources, depDist, fieldTicks, ownHives, enemyBees, enemyHives) > 0 {
 				return true
 			}
 		}
@@ -2839,6 +3155,7 @@ func pickSpawnedBeeMove(
 	frontiers []arena.Coords,
 	distToDeposit map[arena.Coords]int,
 	targetDistFields map[arena.Coords]map[arena.Coords]int,
+	ownHives []arena.Coords,
 	enemyBees []enemyBeeInfo,
 	enemyHives []arena.Coords,
 	stationary map[arena.Coords]bool,
@@ -2876,11 +3193,11 @@ func pickSpawnedBeeMove(
 			continue
 		}
 		fieldTicks := fieldRemainingRegrowthTicks(state, dBF, dFH)
-		harv := harvestableAmount(state, mem, f, kh.resources, dFH, fieldTicks, enemyBees, enemyHives)
+		harv := harvestableAmount(state, mem, f, kh.resources, dFH, fieldTicks, ownHives, enemyBees, enemyHives)
 		if harv == 0 {
 			continue
 		}
-		sc := scoreFieldTarget(f, kh, int(harv), dBF, dFH, state, mem, enemyBees)
+		sc := scoreFieldTarget(f, kh, int(harv), dBF, dFH, state, mem, ownHives, enemyBees, enemyHives)
 		if sc <= 0 && len(frontiers) > 0 {
 			continue
 		}
@@ -2963,7 +3280,7 @@ func pickSpawnedBeeMove(
 			destTicks := fieldRemainingRegrowthTicks(state, 1, destDepDist)
 			isHarvestField := nh.Terrain == arena.TerrainField &&
 				canCompleteHarvestCycle(state, 1, destDepDist) &&
-				harvestableAmount(state, mem, dest, nh.Resources, destDepDist, destTicks, enemyBees, enemyHives) > 0
+				harvestableAmount(state, mem, dest, nh.Resources, destDepDist, destTicks, ownHives, enemyBees, enemyHives) > 0
 			adjCarryingEnemy := false
 			for _, eb := range enemyBees {
 				if eb.hasFlower && dest.Distance(eb.pos) == 1 {
@@ -3134,6 +3451,8 @@ func estimateMapSupply(
 	state *arena.GameState,
 	mem *mapMemory,
 	curBees int,
+	ownHives []arena.Coords,
+	enemyHives []arena.Coords,
 	knownFields []arena.Coords,
 	frontiers []arena.Coords,
 	distToDeposit map[arena.Coords]int,
@@ -3188,11 +3507,9 @@ func estimateMapSupply(
 			}
 		} else if fieldTicks > 0 {
 			est.aliveRegrowFields++
-			if !nearEnemy {
-				isFresh := state.Turn <= kh.lastSeenTurn || state.Rules.RegrowInterval == 0 || (state.Turn-kh.lastSeenTurn) <= state.Rules.RegrowInterval
-				if isFresh {
-					est.safeRegrowFields++
-				}
+			isFresh := state.Turn <= kh.lastSeenTurn || state.Rules.RegrowInterval == 0 || (state.Turn-kh.lastSeenTurn) <= state.Rules.RegrowInterval
+			if !nearEnemy && isFresh {
+				est.safeRegrowFields++
 			}
 		}
 	}
@@ -3209,10 +3526,11 @@ func estimateMapSupply(
 		return est
 	}
 
-	// Empirically discount future regrowth whenever opponents are actively killing fields to 0.
-	_, deadFields, survRatio := mem.fieldSurvivalStats()
+	// Empirically discount future regrowth whenever opponents are actively killing own/neutral
+	// fields to 0 (excluding enemy-side fields we intentionally denied ourselves).
+	_, deadFields, survRatio := mem.territoryFieldSurvivalStats(ownHives, enemyHives)
 	est.survivalFactor = 1.0
-	if deadFields >= 3 {
+	if deadFields >= 4 {
 		est.survivalFactor = survRatio * survRatio
 	} else if state.NumPlayers >= 4 && deadFields >= 2 {
 		est.survivalFactor = survRatio * survRatio
@@ -3227,11 +3545,12 @@ func estimateMapSupply(
 	frontierSupply := min(frontierCap, float64(len(frontiers))*frontierPerHex) * frontierDecay
 	est.baseSupply = est.currentSupply + frontierSupply
 
-	// Track realistic opponent macro scaling: up to 14 bees/opponent on standard maps,
-	// and up to 28 bees/opponent on rich regrowth-preserving maps (or higher when directly observed).
+	// Track realistic opponent macro scaling: smoothly ramp expected opponent bees on
+	// regrowth-preserving 2P/3P maps (including 26-38 field maps) without a cliff at 10 fields/player.
 	estPerOpp := min(14.0, 3.0+float64(state.Turn)/15.0)
-	if fieldsPerPlayer >= 10.0 && est.survivalFactor >= 0.65 {
-		estPerOpp = min(28.0, 3.0+float64(state.Turn)/10.0)
+	if est.survivalFactor >= 0.65 && ((state.NumPlayers == 2 && fieldsPerPlayer >= 6.5) || fieldsPerPlayer >= 9.0) {
+		richScale := min(1.0, max(0.5, (fieldsPerPlayer-5.0)/6.0))
+		estPerOpp = min(14.0+16.0*richScale, 3.0+float64(state.Turn)/10.0)
 	}
 	obsOpp := float64(max(len(enemyBees), mem.totalObservedEnemyBees()))
 	est.estOppBees = max(obsOpp, opponents*estPerOpp)
@@ -3245,14 +3564,24 @@ func estimateMapSupply(
 	}
 	netDrainRate := max(0.15, grossDrainRate-regrowRate)
 	depletion := est.baseSupply / netDrainRate
-	// Alive fields preserved for regrowth sustain matches well beyond initial flower drain:
-	// on rich regrowth-preserving maps (>=10 alive fields/player), preserved seeds keep games
-	// running near MaxTurns; in scorched-earth lobbies, survivalFactor smoothly scales this down.
-	if interval > 0 && est.aliveRegrowFields >= 3*state.NumPlayers && est.currentSupply >= float64(state.Rules.BeeCost)*numPlayers {
-		if fieldsPerPlayer >= 10.0 {
-			depletion += float64(est.aliveRegrowFields) * interval * (0.90 / numPlayers) * est.survivalFactor
-		} else {
-			depletion += float64(est.safeRegrowFields) * interval * (0.50 / numPlayers) * est.survivalFactor
+
+	// Alive fields preserved for regrowth sustain matches well beyond initial flower drain,
+	// even after initial 8->1 flowers are harvested down to 1-flower seeds. In 2P/3P
+	// regrowth-preserving games (high territory survivalFactor), alive seeds keep producing
+	// +1 every RegrowInterval until MaxTurns; in scorched-earth or crowded 4P+ games,
+	// survivalFactor and the lower multiplier smoothly keep the horizon lean.
+	if interval > 0 && est.aliveRegrowFields >= 2*state.NumPlayers && est.survivalFactor >= 0.25 {
+		richnessScale := min(1.0, max(0.35, fieldsPerPlayer/10.0))
+		depletion += float64(est.aliveRegrowFields) * interval * (0.95 * richnessScale / numPlayers) * est.survivalFactor
+		// After the initial wave (Turn >= 140), if empirical territory survival remains high
+		// (>= 0.80) with a healthy seed bank (>= 4 alive fields/player), preserved seeds will
+		// sustain the 2P/3P match toward MaxTurns rather than depleting early. Gating on Turn>=140
+		// prevents over-spawning early against fast-depleting opponents (v1.0.2 / stinger).
+		if state.NumPlayers <= 3 && state.Turn >= 140 && est.survivalFactor >= 0.80 && est.aliveRegrowFields >= 4*state.NumPlayers {
+			regrowSustained := float64(remTurns) * 0.85 * est.survivalFactor
+			if regrowSustained > depletion {
+				depletion = regrowSustained
+			}
 		}
 	}
 	est.estDepletionTurns = min(float64(remTurns), depletion)
@@ -3263,13 +3592,15 @@ func shouldSpawnBee(
 	state *arena.GameState,
 	mem *mapMemory,
 	curBees int,
-	ownHives int,
+	ownHives []arena.Coords,
+	enemyHives []arena.Coords,
 	knownFields []arena.Coords,
 	frontiers []arena.Coords,
 	distToDeposit map[arena.Coords]int,
 	enemyBees []enemyBeeInfo,
 	availableFlowers uint,
 	remTurns uint,
+	pol botPolicy,
 ) bool {
 	beeCost := state.Rules.BeeCost
 	if beeCost == 0 || availableFlowers < beeCost || remTurns == 0 {
@@ -3277,8 +3608,9 @@ func shouldSpawnBee(
 	}
 	cost := float64(beeCost)
 	interval := float64(state.Rules.RegrowInterval)
+	ownHiveCount := max(1, len(ownHives))
 
-	est := estimateMapSupply(state, mem, curBees, knownFields, frontiers, distToDeposit, enemyBees, remTurns)
+	est := estimateMapSupply(state, mem, curBees, ownHives, enemyHives, knownFields, frontiers, distToDeposit, enemyBees, remTurns)
 
 	// Hard endgame cutoff: a new bee must have enough remaining turns to repay BeeCost with profit.
 	minPaybackTurns := est.avgCycle * float64(beeCost+2)
@@ -3292,7 +3624,7 @@ func shouldSpawnBee(
 	if state.NumPlayers <= 1 {
 		frontierSupply := float64(len(frontiers)) * 3.0
 		estFuture := est.singlePlayerSup + frontierSupply
-		maxBees1P := min(12, max(4, ownHives*4+est.activeFields/2+2))
+		maxBees1P := min(12, max(4, ownHiveCount*4+est.activeFields/2+2))
 		if curBees >= maxBees1P {
 			return false
 		}
@@ -3311,28 +3643,25 @@ func shouldSpawnBee(
 	numPlayers := float64(state.NumPlayers)
 	opponents := float64(state.NumPlayers - 1)
 
-	// Strict low-remaining-flower cutoff once the map is mostly explored and genuinely depleted.
-	if len(frontiers) < 6 && est.currentSupply < cost*float64(state.NumPlayers+2) {
-		return false
-	}
-
 	if est.estDepletionTurns < est.avgCycle*float64(beeCost+1) {
 		return false
 	}
 
 	// Credit sustainable regrowth occurring BEFORE estDepletionTurns across alive fields,
-	// scaled by observed field survivalFactor so scorched-earth lobbies never over-spawn
-	// while regrowth-preserving 2P/3P ladder maps unlock full multi-hive macro booming.
+	// smoothly interpolated by fieldsPerPlayer and scaled by territory survivalFactor so
+	// medium 26-38 field regrowth maps never freeze at 6-11 bees while scorched-earth lobbies
+	// automatically stay lean.
 	fieldsPerPlayer := float64(est.activeFields) / max(1.0, numPlayers)
 	safePerPlayer := float64(est.safeRegrowFields) / max(1.0, numPlayers)
 	realisticRegrowth := 0.0
 	if interval > 0 && est.aliveRegrowFields > 0 {
 		horizonTicks := est.estDepletionTurns / interval
 		contestedFields := max(0, est.aliveRegrowFields-est.safeRegrowFields)
-		if fieldsPerPlayer >= 10.0 {
-			safeRegrow := float64(est.safeRegrowFields) * min(16.0, 0.85*horizonTicks)
-			contestedRegrow := float64(contestedFields) * min(12.0, 0.60*horizonTicks)
-			realisticRegrowth = (safeRegrow + contestedRegrow) * est.survivalFactor
+		if state.NumPlayers <= 3 && est.aliveRegrowFields >= 3*state.NumPlayers {
+			richFrac := min(1.0, max(0.0, (fieldsPerPlayer-4.0)/6.0))
+			safeTicks := min(20.0, (0.65+0.20*richFrac)*horizonTicks)
+			contestedTicks := min(14.0, (0.40+0.20*richFrac)*horizonTicks)
+			realisticRegrowth = (float64(est.safeRegrowFields)*safeTicks + float64(contestedFields)*contestedTicks) * est.survivalFactor
 		} else if fieldsPerPlayer >= 8.0 || safePerPlayer >= 4.0 {
 			safeRegrow := float64(est.safeRegrowFields) * min(10.0, 0.60*horizonTicks)
 			contestedRegrow := float64(contestedFields) * min(4.0, 0.25*horizonTicks)
@@ -3341,40 +3670,48 @@ func shouldSpawnBee(
 			realisticRegrowth = float64(est.safeRegrowFields) * min(3.0, 0.45*horizonTicks) * est.survivalFactor
 		}
 	}
+
+	// Strict low-remaining-flower cutoff once the map is mostly explored and genuinely depleted
+	// (accounting for sustainable regrowth so 1-flower-seed regrowth maps do not stall).
+	if len(frontiers) < 6 && (est.currentSupply+realisticRegrowth*0.5) < cost*float64(state.NumPlayers+2) {
+		return false
+	}
+
 	totalSupply := est.baseSupply + realisticRegrowth
 
-	// Dynamic bee cap scaled cleanly with hive infrastructure, per-player field richness,
-	// observed regrowth survival, and remaining supply: lean in crowded 4P/6P sprints and
-	// scorched-earth matches, booming to 15-38 bees on rich regrowth-preserving 2P/3P maps.
-	hiveCap := ownHives*6 + 2
-	if ownHives <= 1 {
-		if fieldsPerPlayer >= 10.0 || len(frontiers) >= 12 {
+	// Dynamic bee cap scaled smoothly with hive infrastructure, per-player field richness,
+	// observed territory regrowth survival, and remaining supply.
+	hiveCap := ownHiveCount*6 + 2
+	if ownHiveCount <= 1 {
+		if fieldsPerPlayer >= 7.0 || len(frontiers) >= 10 {
 			hiveCap = 12
 		} else {
 			hiveCap = 8
 		}
-	} else if fieldsPerPlayer >= 10.0 && est.survivalFactor >= 0.65 {
-		hiveCap = ownHives*9 + 2
+	} else if fieldsPerPlayer >= 6.0 && est.survivalFactor >= 0.55 {
+		richFrac := min(1.0, max(0.0, (fieldsPerPlayer-5.0)/5.0))
+		perHive := 6.0 + 3.0*richFrac*est.survivalFactor
+		hiveCap = int(float64(ownHiveCount)*perHive) + 2
 	}
-	fieldCap := max(6, int(fieldsPerPlayer*1.25)+min(6, len(frontiers)/(state.NumPlayers+1))+1)
-	if fieldsPerPlayer >= 10.0 {
-		estFPP := fieldsPerPlayer + float64(min(10, len(frontiers)/(state.NumPlayers+1)))
-		richFieldCap := max(6, int(estFPP*0.92*(0.65+0.35*est.survivalFactor))+2)
-		fieldCap = richFieldCap
+	estFPP := fieldsPerPlayer + float64(min(10, len(frontiers)/(state.NumPlayers+1)))
+	var fieldCap int
+	if pol.is2P && est.survivalFactor >= 0.60 {
+		// In 2P regrowth ranching, support enough bees to camp own seeds AND contest mid-map.
+		fieldCap = max(6, int(estFPP*1.12*(0.60+0.40*est.survivalFactor))+2)
+	} else if fieldsPerPlayer >= 8.0 {
+		fieldCap = max(6, int(estFPP*0.92*(0.55+0.45*est.survivalFactor))+2)
+	} else {
+		fieldCap = max(6, int(fieldsPerPlayer*1.25*(0.55+0.45*est.survivalFactor))+min(6, len(frontiers)/(state.NumPlayers+1))+1)
 	}
 	supplyScaledCap := int(totalSupply/(cost*max(2.0, numPlayers*0.85+1.0))) + 2
-	hardCap := 38
-	if state.NumPlayers >= 4 {
-		hardCap = 24
-	}
-	maxBees := min(hardCap, min(hiveCap, min(fieldCap, supplyScaledCap)))
+	maxBees := min(pol.hardBeeCap, min(hiveCap, min(fieldCap, supplyScaledCap)))
 	if curBees >= maxBees {
 		return false
 	}
 
 	// Marginal share gain of adding bee (curBees+1) against opponent harvesting power.
-	wBefore := effectiveHarvesterWeight(float64(curBees), ownHives)
-	wAfter := effectiveHarvesterWeight(float64(curBees+1), ownHives)
+	wBefore := effectiveHarvesterWeight(float64(curBees), ownHiveCount)
+	wAfter := effectiveHarvesterWeight(float64(curBees+1), ownHiveCount)
 	estOppHives := max(1, int(math.Round(est.estOppBees/(opponents*6.0))))
 	wOpp := opponents * effectiveHarvesterWeight(est.estOppBees/opponents, estOppHives)
 
@@ -3438,7 +3775,7 @@ func scoreForwardHiveSite(
 	fieldsPerPlayer := float64(est.activeFields) / float64(max(1, state.NumPlayers))
 	frontiersPerPlayer := float64(len(frontiers)) / float64(max(1, state.NumPlayers))
 	minDepDist := 4
-	if state.NumPlayers > 1 && ownHiveCount < targetHives && fieldsPerPlayer >= 10.0 {
+	if state.NumPlayers > 1 && ownHiveCount < targetHives && ((state.NumPlayers == 2 && (fieldsPerPlayer >= 7.0 || est.activeFields >= 12)) || fieldsPerPlayer >= 9.0) {
 		minDepDist = 3
 	}
 	depDist := lookupDist(distToDeposit, pos)
@@ -3457,7 +3794,7 @@ func scoreForwardHiveSite(
 	hiveCost := float64(rules.HiveCost)
 	totalCost := float64(rules.HiveCost + rules.BeeCost)
 	requiredSavings := max(hiveCost*1.35, totalCost)
-	if state.NumPlayers > 1 && (fieldsPerPlayer >= 10.0 || frontiersPerPlayer >= 6.0) {
+	if state.NumPlayers > 1 && (fieldsPerPlayer >= 7.0 || frontiersPerPlayer >= 5.0) {
 		requiredSavings = max(hiveCost*1.15, totalCost)
 	}
 
@@ -3544,9 +3881,9 @@ func scoreForwardHiveSite(
 				if preDepletionTicks > 0 {
 					if !nearEnemy {
 						regrow = min(12.0, 0.70*float64(preDepletionTicks)) * est.survivalFactor
-					} else if fieldsPerPlayer >= 10.0 {
+					} else if fieldsPerPlayer >= 7.0 {
 						// Building a forward hive adjacent to a contested mid-map cluster wins local
-						// regrowth control on rich maps rather than conceding it to opponents.
+						// regrowth control rather than conceding it to opponents.
 						regrow = min(8.0, 0.45*float64(preDepletionTicks)) * est.survivalFactor
 					}
 				}
@@ -3592,19 +3929,25 @@ func scoreForwardHiveSite(
 	savedFraction := (oldAvgCycle - newAvgCycle) / oldAvgCycle
 	distanceSavingsValue := reachableNew * savedFraction * captureEff
 
-	// On rich multiplayer maps (>=10 fields/player or >=6 frontiers/player), additional hives
-	// also provide high-value front-line spawn throughput and shorter, safer deposit lanes.
+	// On rich multiplayer maps (and medium 2P maps), additional hives also provide high-value
+	// front-line spawn throughput, territory control, and shorter, safer deposit lanes.
 	infraBonus := 0.0
+	qualifiesInfra := (state.NumPlayers == 2 && (fieldsPerPlayer >= 7.0 || frontiersPerPlayer >= 5.0)) ||
+		(state.NumPlayers >= 3 && (fieldsPerPlayer >= 9.0 || frontiersPerPlayer >= 6.0))
 	if state.NumPlayers > 1 && ownHiveCount < targetHives &&
-		(fieldsPerPlayer >= 10.0 || frontiersPerPlayer >= 6.0) &&
-		effectiveHorizon >= 150.0 && clusterRawFlowers >= 10.0 {
+		qualifiesInfra && effectiveHorizon >= 150.0 && clusterRawFlowers >= 8.0 {
 		switch ownHiveCount {
 		case 1:
-			infraBonus = 8.0
+			infraBonus = 8.5
 		case 2:
-			infraBonus = 6.5
+			infraBonus = 7.0
 		default:
-			infraBonus = 5.0
+			infraBonus = 5.5
+		}
+		// In 2P zero-sum play, prioritize claiming forward mid-map clusters (depDist >= 4)
+		// with >= 3 fields so we seize central regrowth control before the opponent.
+		if state.NumPlayers == 2 && depDist >= 4 && clusterFields >= 3 {
+			infraBonus += 3.5
 		}
 	}
 
@@ -3625,7 +3968,7 @@ func scoreForwardHiveSite(
 func pickForwardHiveCandidate(
 	state *arena.GameState,
 	ownBees []beeInfo,
-	ownHiveCount int,
+	ownHives []arena.Coords,
 	targetHives int,
 	acted map[arena.Coords]bool,
 	mem *mapMemory,
@@ -3636,12 +3979,13 @@ func pickForwardHiveCandidate(
 	enemyWalls map[arena.Coords]bool,
 	remTurns uint,
 	enemyBees []enemyBeeInfo,
+	enemyHives []arena.Coords,
 	rules arena.Rules,
 ) (arena.Coords, bool) {
 	if remTurns == 0 || len(knownFields) == 0 {
 		return arena.Coords{}, false
 	}
-	est := estimateMapSupply(state, mem, len(ownBees), knownFields, frontiers, distToDeposit, enemyBees, remTurns)
+	est := estimateMapSupply(state, mem, len(ownBees), ownHives, enemyHives, knownFields, frontiers, distToDeposit, enemyBees, remTurns)
 	if est.estDepletionTurns <= 0 {
 		return arena.Coords{}, false
 	}
@@ -3655,7 +3999,7 @@ func pickForwardHiveCandidate(
 			continue
 		}
 		sc, ok := scoreForwardHiveSite(
-			bee.pos, state, len(ownBees), ownHiveCount, targetHives, mem,
+			bee.pos, state, len(ownBees), len(ownHives), targetHives, mem,
 			knownFields, frontiers, distToDeposit, staticBlocked, enemyWalls,
 			est, enemyBees, rules,
 		)
@@ -3676,7 +4020,7 @@ func pickForwardHiveCandidate(
 func pickForwardHiveAnchor(
 	state *arena.GameState,
 	ownBees []beeInfo,
-	ownHiveCount int,
+	ownHives []arena.Coords,
 	targetHives int,
 	acted map[arena.Coords]bool,
 	mem *mapMemory,
@@ -3687,22 +4031,27 @@ func pickForwardHiveAnchor(
 	enemyWalls map[arena.Coords]bool,
 	remTurns uint,
 	enemyBees []enemyBeeInfo,
+	enemyHives []arena.Coords,
 	rules arena.Rules,
 ) (arena.Coords, bool) {
-	if remTurns == 0 || len(knownFields) == 0 {
+	if remTurns == 0 || len(knownFields) == 0 || len(ownBees) == 0 {
 		return arena.Coords{}, false
 	}
-	var freeEmptyBees []arena.Coords
+	// Use all own bees as distance anchors so hive reservation does not flicker off on turns
+	// when all bees temporarily carry flowers; builder dispatch still selects an unacted empty bee.
+	beeAnchors := make([]arena.Coords, 0, len(ownBees))
 	for _, bee := range ownBees {
 		if !acted[bee.pos] && !bee.hasFlower {
-			freeEmptyBees = append(freeEmptyBees, bee.pos)
+			beeAnchors = append(beeAnchors, bee.pos)
 		}
 	}
-	if len(freeEmptyBees) == 0 {
-		return arena.Coords{}, false
+	if len(beeAnchors) == 0 {
+		for _, bee := range ownBees {
+			beeAnchors = append(beeAnchors, bee.pos)
+		}
 	}
 
-	est := estimateMapSupply(state, mem, len(ownBees), knownFields, frontiers, distToDeposit, enemyBees, remTurns)
+	est := estimateMapSupply(state, mem, len(ownBees), ownHives, enemyHives, knownFields, frontiers, distToDeposit, enemyBees, remTurns)
 	if est.estDepletionTurns < 120.0 {
 		return arena.Coords{}, false
 	}
@@ -3720,6 +4069,10 @@ func pickForwardHiveAnchor(
 	}
 	slices.SortFunc(candidates, compareCoords)
 
+	maxAnchorDist := 9
+	if state.NumPlayers == 2 {
+		maxAnchorDist = 12
+	}
 	bestScore := -math.MaxFloat64
 	var bestPos arena.Coords
 	found := false
@@ -3729,12 +4082,12 @@ func pickForwardHiveAnchor(
 			(h.Entity.Type == arena.EntityHive || h.Entity.Type == arena.EntityWall) {
 			continue
 		}
-		minDist := nearestDistance(pos, freeEmptyBees)
-		if minDist > 9 {
+		minDist := nearestDistance(pos, beeAnchors)
+		if minDist > maxAnchorDist {
 			continue
 		}
 		sc, ok := scoreForwardHiveSite(
-			pos, state, len(ownBees), ownHiveCount, targetHives, mem,
+			pos, state, len(ownBees), len(ownHives), targetHives, mem,
 			knownFields, frontiers, distToDeposit, staticBlocked, enemyWalls,
 			est, enemyBees, rules,
 		)

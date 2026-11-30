@@ -290,6 +290,37 @@ func (m *mapMemory) fieldSurvivalStats() (alive int, dead int, ratio float64) {
 	return alive, dead, float64(alive) / float64(total)
 }
 
+// territoryFieldSurvivalStats returns (alive, dead, survivalRatio) restricted to own-side and
+// neutral discovered fields (excluding fields strictly closer to an enemy hive than to any own
+// hive). This prevents our own intentional enemy-seed denial from falsely triggering scorched-earth
+// survival penalties or self-sabotage on our own regrowth ranch.
+func (m *mapMemory) territoryFieldSurvivalStats(ownHives, enemyHives []arena.Coords) (alive int, dead int, ratio float64) {
+	if m == nil {
+		return 0, 0, 1.0
+	}
+	if len(ownHives) == 0 || len(enemyHives) == 0 {
+		return m.fieldSurvivalStats()
+	}
+	for pos, kh := range m.known {
+		if kh.terrain != arena.TerrainField {
+			continue
+		}
+		if nearestDistance(pos, enemyHives) < nearestDistance(pos, ownHives) {
+			continue
+		}
+		if kh.resources > 0 {
+			alive++
+		} else {
+			dead++
+		}
+	}
+	total := alive + dead
+	if total == 0 {
+		return m.fieldSurvivalStats()
+	}
+	return alive, dead, float64(alive) / float64(total)
+}
+
 // knownEnemyHives returns all remembered enemy HIVE coordinates, sorted deterministically.
 func (m *mapMemory) knownEnemyHives() []arena.Coords {
 	if len(m.enemyHives) == 0 {
