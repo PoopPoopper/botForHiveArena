@@ -1,35 +1,52 @@
 package bot
 
 import (
-	"container/heap"
-
 	"NPC/internal/arena"
 )
 
 const infDist = 1 << 28
 
-type pqItem struct {
-	pos  arena.Coords
-	dist int
+// dialQueue is a zero-boxing circular bucket priority queue (Dial's algorithm) for small
+// positive integer edge weights (1..maxStepCost). Pushing and popping are O(1) amortized
+// and produce exact, mathematically unique shortest distances.
+type dialQueue struct {
+	buckets [][]arena.Coords
+	curDist int
+	size    int
 }
 
-type coordPQ []pqItem
-
-func (pq coordPQ) Len() int { return len(pq) }
-func (pq coordPQ) Less(i, j int) bool {
-	if pq[i].dist != pq[j].dist {
-		return pq[i].dist < pq[j].dist
+func newDialQueue(maxStepCost int) dialQueue {
+	if maxStepCost < 1 {
+		maxStepCost = 1
 	}
-	return compareCoords(pq[i].pos, pq[j].pos) < 0
+	return dialQueue{
+		buckets: make([][]arena.Coords, maxStepCost+1),
+	}
 }
-func (pq coordPQ) Swap(i, j int) { pq[i], pq[j] = pq[j], pq[i] }
-func (pq *coordPQ) Push(x any)   { *pq = append(*pq, x.(pqItem)) }
-func (pq *coordPQ) Pop() any {
-	old := *pq
-	n := len(old)
-	item := old[n-1]
-	*pq = old[:n-1]
-	return item
+
+func (q *dialQueue) push(pos arena.Coords, dist int) {
+	idx := dist % len(q.buckets)
+	q.buckets[idx] = append(q.buckets[idx], pos)
+	q.size++
+}
+
+func (q *dialQueue) pop() (arena.Coords, int, bool) {
+	if q.size == 0 {
+		return arena.Coords{}, 0, false
+	}
+	n := len(q.buckets)
+	for {
+		idx := q.curDist % n
+		b := q.buckets[idx]
+		if len(b) > 0 {
+			last := len(b) - 1
+			pos := b[last]
+			q.buckets[idx] = b[:last]
+			q.size--
+			return pos, q.curDist, true
+		}
+		q.curDist++
+	}
 }
 
 // distanceField runs a deterministic multi-source BFS on the known walkable hex graph,
@@ -85,20 +102,21 @@ func distanceFieldWeighted(
 		return dist
 	}
 
-	pq := make(coordPQ, 0, len(mem.known))
+	q := newDialQueue(max(1, wallStepCost))
 	for _, src := range sources {
 		if _, seen := dist[src]; seen {
 			continue
 		}
 		dist[src] = 0
-		pq = append(pq, pqItem{pos: src, dist: 0})
+		q.push(src, 0)
 	}
-	heap.Init(&pq)
 
-	for pq.Len() > 0 {
-		item := heap.Pop(&pq).(pqItem)
-		cur := item.pos
-		if item.dist != dist[cur] {
+	for {
+		cur, curDist, ok := q.pop()
+		if !ok {
+			break
+		}
+		if curDist != dist[cur] {
 			continue
 		}
 		// A bee moves from neighbor `prev` INTO `cur`, so entering an enemy wall at `cur`
@@ -107,7 +125,7 @@ func distanceFieldWeighted(
 		if enemyWalls[cur] {
 			stepCost = wallStepCost
 		}
-		nextDist := item.dist + stepCost
+		nextDist := curDist + stepCost
 		for _, dir := range arena.AllDirections {
 			prev := cur.Neighbour(dir)
 			if !mem.isWalkable(prev) || blocked[prev] {
@@ -115,7 +133,7 @@ func distanceFieldWeighted(
 			}
 			if old, seen := dist[prev]; !seen || nextDist < old {
 				dist[prev] = nextDist
-				heap.Push(&pq, pqItem{pos: prev, dist: nextDist})
+				q.push(prev, nextDist)
 			}
 		}
 	}
@@ -139,20 +157,21 @@ func distanceFieldDynamic(
 		return dist
 	}
 
-	pq := make(coordPQ, 0, len(mem.known))
+	q := newDialQueue(max(1, max(wallStepCost, softCost)))
 	for _, src := range sources {
 		if _, seen := dist[src]; seen {
 			continue
 		}
 		dist[src] = 0
-		pq = append(pq, pqItem{pos: src, dist: 0})
+		q.push(src, 0)
 	}
-	heap.Init(&pq)
 
-	for pq.Len() > 0 {
-		item := heap.Pop(&pq).(pqItem)
-		cur := item.pos
-		if item.dist != dist[cur] {
+	for {
+		cur, curDist, ok := q.pop()
+		if !ok {
+			break
+		}
+		if curDist != dist[cur] {
 			continue
 		}
 		stepCost := 1
@@ -162,7 +181,7 @@ func distanceFieldDynamic(
 		if softBlocked[cur] && softCost > stepCost {
 			stepCost = softCost
 		}
-		nextDist := item.dist + stepCost
+		nextDist := curDist + stepCost
 		for _, dir := range arena.AllDirections {
 			prev := cur.Neighbour(dir)
 			if !mem.isWalkable(prev) || blocked[prev] {
@@ -170,7 +189,7 @@ func distanceFieldDynamic(
 			}
 			if old, seen := dist[prev]; !seen || nextDist < old {
 				dist[prev] = nextDist
-				heap.Push(&pq, pqItem{pos: prev, dist: nextDist})
+				q.push(prev, nextDist)
 			}
 		}
 	}
@@ -224,13 +243,15 @@ func computeBFSWeighted(
 	dist := make(map[arena.Coords]int, len(mem.known))
 	dist[start] = 0
 
-	pq := coordPQ{{pos: start, dist: 0}}
-	heap.Init(&pq)
+	q := newDialQueue(max(1, wallStepCost))
+	q.push(start, 0)
 
-	for pq.Len() > 0 {
-		item := heap.Pop(&pq).(pqItem)
-		cur := item.pos
-		if item.dist != dist[cur] {
+	for {
+		cur, curDist, ok := q.pop()
+		if !ok {
+			break
+		}
+		if curDist != dist[cur] {
 			continue
 		}
 		for _, dir := range arena.AllDirections {
@@ -242,10 +263,10 @@ func computeBFSWeighted(
 			if enemyWalls[next] {
 				stepCost = wallStepCost
 			}
-			nextDist := item.dist + stepCost
+			nextDist := curDist + stepCost
 			if old, seen := dist[next]; !seen || nextDist < old {
 				dist[next] = nextDist
-				heap.Push(&pq, pqItem{pos: next, dist: nextDist})
+				q.push(next, nextDist)
 			}
 		}
 	}

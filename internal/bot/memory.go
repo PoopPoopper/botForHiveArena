@@ -266,6 +266,30 @@ func (m *mapMemory) knownFields() []arena.Coords {
 	return out
 }
 
+// fieldSurvivalStats returns (aliveFields, deadFields, survivalRatio) across all discovered
+// TerrainField hexes in persistent memory so the bot can empirically distinguish regrowth-preserving
+// lobbies from scorched-earth seed-killing lobbies.
+func (m *mapMemory) fieldSurvivalStats() (alive int, dead int, ratio float64) {
+	if m == nil {
+		return 0, 0, 1.0
+	}
+	for _, kh := range m.known {
+		if kh.terrain != arena.TerrainField {
+			continue
+		}
+		if kh.resources > 0 {
+			alive++
+		} else {
+			dead++
+		}
+	}
+	total := alive + dead
+	if total == 0 {
+		return 0, 0, 1.0
+	}
+	return alive, dead, float64(alive) / float64(total)
+}
+
 // knownEnemyHives returns all remembered enemy HIVE coordinates, sorted deterministically.
 func (m *mapMemory) knownEnemyHives() []arena.Coords {
 	if len(m.enemyHives) == 0 {
