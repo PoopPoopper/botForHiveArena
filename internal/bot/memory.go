@@ -18,20 +18,22 @@ type knownHex struct {
 // out-of-FOV flower regrowth, permanent enemy hive locations, recent enemy bee activity,
 // and proven off-map coordinates across turns.
 type mapMemory struct {
-	known         map[arena.Coords]knownHex
-	outOfBounds   map[arena.Coords]bool
-	enemyHives    map[arena.Coords]bool
-	enemyActivity map[arena.Coords]uint
-	lastTurn      uint
-	initialized   bool
+	known             map[arena.Coords]knownHex
+	outOfBounds       map[arena.Coords]bool
+	enemyHives        map[arena.Coords]bool
+	enemyActivity     map[arena.Coords]uint
+	observedEnemyBees map[int]int
+	lastTurn          uint
+	initialized       bool
 }
 
 func newMapMemory() *mapMemory {
 	return &mapMemory{
-		known:         make(map[arena.Coords]knownHex, 256),
-		outOfBounds:   make(map[arena.Coords]bool, 64),
-		enemyHives:    make(map[arena.Coords]bool, 8),
-		enemyActivity: make(map[arena.Coords]uint, 16),
+		known:             make(map[arena.Coords]knownHex, 256),
+		outOfBounds:       make(map[arena.Coords]bool, 64),
+		enemyHives:        make(map[arena.Coords]bool, 8),
+		enemyActivity:     make(map[arena.Coords]uint, 16),
+		observedEnemyBees: make(map[int]int, 6),
 	}
 }
 
@@ -48,10 +50,12 @@ func (m *mapMemory) Update(state *arena.GameState, playerID int) {
 		clear(m.outOfBounds)
 		clear(m.enemyHives)
 		clear(m.enemyActivity)
+		clear(m.observedEnemyBees)
 		m.initialized = false
 	}
 
 	var ownEntities []arena.Coords
+	seenEnemyBeesThisTurn := make(map[int]int, 6)
 	for pos, h := range state.Hexes {
 		if h == nil {
 			continue
@@ -70,7 +74,13 @@ func (m *mapMemory) Update(state *arena.GameState, playerID int) {
 				m.enemyHives[pos] = true
 			} else if h.Entity.Type == arena.EntityBee {
 				m.enemyActivity[pos] = state.Turn
+				seenEnemyBeesThisTurn[h.Entity.Player]++
 			}
+		}
+	}
+	for oppID, cnt := range seenEnemyBeesThisTurn {
+		if cnt > m.observedEnemyBees[oppID] {
+			m.observedEnemyBees[oppID] = cnt
 		}
 	}
 
@@ -267,6 +277,19 @@ func (m *mapMemory) knownEnemyHives() []arena.Coords {
 	}
 	slices.SortFunc(out, compareCoords)
 	return out
+}
+
+// totalObservedEnemyBees returns the sum of peak simultaneously observed bee counts
+// across all enemy players seen so far in this match.
+func (m *mapMemory) totalObservedEnemyBees() int {
+	if m == nil || len(m.observedEnemyBees) == 0 {
+		return 0
+	}
+	total := 0
+	for _, cnt := range m.observedEnemyBees {
+		total += cnt
+	}
+	return total
 }
 
 func compareCoords(a, b arena.Coords) int {
