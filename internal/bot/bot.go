@@ -84,6 +84,7 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 	)
 	staticBlocked := make(map[arena.Coords]bool, len(state.Hexes))
 	enemyWalls := make(map[arena.Coords]bool)
+	friendlyWalls := make(map[arena.Coords]bool)
 	occupied := make(map[arena.Coords]bool, len(state.Hexes))
 
 	// Remembered enemy hives remain permanent impassable obstacles even outside current FOV.
@@ -108,6 +109,7 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 		case arena.EntityWall:
 			if h.Entity.Player == playerID {
 				staticBlocked[pos] = true
+				friendlyWalls[pos] = true
 			} else {
 				enemyWalls[pos] = true
 			}
@@ -983,30 +985,48 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 	b.recentDetourFrom = nextDetours
 	b.recentDetourTurn = state.Turn
 
-	// Remaining unmoved bees: emit ATTACK against adjacent blocking enemy walls when beneficial.
+	// Remaining unmoved bees: emit ATTACK against adjacent blocking enemy walls when beneficial,
+	// or break out through an adjacent friendly wall if completely boxed in with no valid moves.
 	for _, bee := range movers {
 		if ctx.Err() != nil {
 			break
 		}
-		if moved[bee.pos] || len(enemyWalls) == 0 {
+		if moved[bee.pos] || (len(enemyWalls) == 0 && len(friendlyWalls) == 0) {
 			continue
 		}
 		goal, hasGoal := targetByBee[bee.pos]
-		stayScore := evalBeePosition(
-			bee.pos, bee.hasFlower, goal, hasGoal,
-			b.mem, state, distToDeposit, targetDistFields, enemyBees, stationary, stunChance,
-		)
-		if wallDir, wallScore, ok := bestEnemyWallAttack(
-			bee, goal, hasGoal, state, occupied, distToDeposit, targetDistFields, enemyWalls, wallBreakTurns, stayScore,
-		); ok && wallScore > stayScore+1e-6 {
-			wallAttackOrders = append(wallAttackOrders, &arena.Order{
-				Type:      arena.OrderAttack,
-				Player:    playerID,
-				Coords:    bee.pos,
-				Direction: wallDir,
-			})
-			moved[bee.pos] = true
-			stationary[bee.pos] = true
+		if len(enemyWalls) > 0 {
+			stayScore := evalBeePosition(
+				bee.pos, bee.hasFlower, goal, hasGoal,
+				b.mem, state, distToDeposit, targetDistFields, enemyBees, stationary, stunChance,
+			)
+			if wallDir, wallScore, ok := bestEnemyWallAttack(
+				bee, goal, hasGoal, state, occupied, distToDeposit, targetDistFields, enemyWalls, wallBreakTurns, stayScore,
+			); ok && wallScore > stayScore+1e-6 {
+				wallAttackOrders = append(wallAttackOrders, &arena.Order{
+					Type:      arena.OrderAttack,
+					Player:    playerID,
+					Coords:    bee.pos,
+					Direction: wallDir,
+				})
+				moved[bee.pos] = true
+				stationary[bee.pos] = true
+				continue
+			}
+		}
+		if len(friendlyWalls) > 0 {
+			if wallDir, ok := bestFriendlyWallBreakout(
+				bee, goal, hasGoal, state, occupied, vacatedBy, ownHives, knownFields, friendlyWalls,
+			); ok {
+				wallAttackOrders = append(wallAttackOrders, &arena.Order{
+					Type:      arena.OrderAttack,
+					Player:    playerID,
+					Coords:    bee.pos,
+					Direction: wallDir,
+				})
+				moved[bee.pos] = true
+				stationary[bee.pos] = true
+			}
 		}
 	}
 
@@ -1369,6 +1389,13 @@ func (b *Bot) DecideFast(state *arena.GameState, playerID int) []*arena.Order {
 				Direction: dir,
 			})
 			occupied[dest] = true
+		} else if wallDir, canBreak := pickFastWallBreakout(state, bee, playerID, ownHives, emptyTargets); canBreak {
+			orders = append(orders, &arena.Order{
+				Type:      arena.OrderAttack,
+				Player:    playerID,
+				Coords:    bee.pos,
+				Direction: wallDir,
+			})
 		}
 	}
 
@@ -3301,6 +3328,121 @@ func bestEnemyWallAttack(
 		}
 	}
 	return bestDir, bestScore, found
+}
+
+// bestFriendlyWallBreakout handles the 1-tile friendly-wall prison fallback: if a bee has
+// zero valid walkable moves (including vacated neighbors), select an adjacent friendly wall
+// to ATTACK so it can break out instead of sitting permanently idle.
+func bestFriendlyWallBreakout(
+	bee beeInfo,
+	goal arena.Coords,
+	hasGoal bool,
+	state *arena.GameState,
+	occupied map[arena.Coords]bool,
+	vacatedBy map[arena.Coords]int,
+	ownHives []arena.Coords,
+	knownFields []arena.Coords,
+	friendlyWalls map[arena.Coords]bool,
+) (arena.Direction, bool) {
+	for _, n := range bee.pos.Neighbours() {
+		nh := state.Hexes[n]
+		if nh == nil || !nh.Terrain.IsWalkable() {
+			continue
+		}
+		if !occupied[n] {
+			return "", false
+		}
+		if _, wasVacated := vacatedBy[n]; wasVacated {
+			return "", false
+		}
+	}
+
+	var targets []arena.Coords
+	switch {
+	case bee.hasFlower && len(ownHives) > 0:
+		targets = ownHives
+	case hasGoal:
+		targets = []arena.Coords{goal}
+	case len(knownFields) > 0:
+		targets = knownFields
+	case len(ownHives) > 0:
+		targets = ownHives
+	}
+
+	bestScore := -math.MaxFloat64
+	var bestDir arena.Direction
+	found := false
+
+	for _, dir := range arena.AllDirections {
+		dest := bee.pos.Neighbour(dir)
+		if !friendlyWalls[dest] {
+			continue
+		}
+		// Prefer a wall that opens onto walkable space beyond it and leads toward our objective.
+		beyondOpen := 0
+		for _, n := range dest.Neighbours() {
+			if n == bee.pos {
+				continue
+			}
+			if nh := state.Hexes[n]; nh != nil && nh.Terrain.IsWalkable() && !occupied[n] {
+				beyondOpen++
+			}
+		}
+		sc := float64(beyondOpen) * 5.0
+		if len(targets) > 0 {
+			sc -= float64(nearestDistance(dest, targets)) * 2.0
+		}
+		if !found || sc > bestScore {
+			found = true
+			bestScore = sc
+			bestDir = dir
+		}
+	}
+	return bestDir, found
+}
+
+// pickFastWallBreakout provides a zero-BFS breakout fallback for DecideFast when a bee has
+// no valid moves and is adjacent to a wall (preferring enemy walls over friendly walls).
+func pickFastWallBreakout(
+	state *arena.GameState,
+	bee beeInfo,
+	playerID int,
+	ownHives []arena.Coords,
+	emptyTargets []arena.Coords,
+) (arena.Direction, bool) {
+	var targets []arena.Coords
+	if bee.hasFlower && len(ownHives) > 0 {
+		targets = ownHives
+	} else if len(emptyTargets) > 0 {
+		targets = emptyTargets
+	} else if len(ownHives) > 0 {
+		targets = ownHives
+	}
+
+	bestScore := -math.MaxFloat64
+	var bestDir arena.Direction
+	found := false
+
+	for _, dir := range arena.AllDirections {
+		dest := bee.pos.Neighbour(dir)
+		nh := state.Hexes[dest]
+		if nh == nil || nh.Entity == nil || nh.Entity.Type != arena.EntityWall {
+			continue
+		}
+		sc := 0.0
+		if nh.Entity.Player != playerID {
+			sc += 100.0 // Prefer breaking enemy walls over friendly walls.
+		}
+		if len(targets) > 0 {
+			sc -= float64(nearestDistance(dest, targets)) * 2.0
+		}
+		if !found || sc > bestScore {
+			found = true
+			bestScore = sc
+			bestDir = dir
+		}
+	}
+	return bestDir, found
 }
 
 // collectFOVBoundaryHexes returns walkable visible hexes sitting at the outer edge of
