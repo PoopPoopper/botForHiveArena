@@ -94,7 +94,21 @@ func distanceFieldWeighted(
 	enemyWalls map[arena.Coords]bool,
 	wallStepCost int,
 ) map[arena.Coords]int {
-	if len(enemyWalls) == 0 || wallStepCost <= 0 {
+	return distanceFieldWeightedWithCosts(mem, sources, nil, blocked, enemyWalls, wallStepCost)
+}
+
+// distanceFieldWeightedWithCosts generalizes distanceFieldWeighted with optional per-source
+// initial costs (e.g., penalizing deposit hexes currently occupied by enemy bees so carrying
+// bees prefer open deposit hexes or breaking enemy-wall hive blockades).
+func distanceFieldWeightedWithCosts(
+	mem *mapMemory,
+	sources []arena.Coords,
+	sourceCosts map[arena.Coords]int,
+	blocked map[arena.Coords]bool,
+	enemyWalls map[arena.Coords]bool,
+	wallStepCost int,
+) map[arena.Coords]int {
+	if len(enemyWalls) == 0 && len(sourceCosts) == 0 {
 		return distanceField(mem, sources, blocked)
 	}
 	dist := make(map[arena.Coords]int, len(mem.known))
@@ -102,13 +116,24 @@ func distanceFieldWeighted(
 		return dist
 	}
 
-	q := newDialQueue(max(1, wallStepCost))
+	maxCost := max(1, wallStepCost)
+	for _, c := range sourceCosts {
+		if c > maxCost {
+			maxCost = c
+		}
+	}
+
+	q := newDialQueue(maxCost)
 	for _, src := range sources {
-		if _, seen := dist[src]; seen {
+		initCost := 0
+		if sourceCosts != nil {
+			initCost = max(0, sourceCosts[src])
+		}
+		if old, seen := dist[src]; seen && old <= initCost {
 			continue
 		}
-		dist[src] = 0
-		q.push(src, 0)
+		dist[src] = initCost
+		q.push(src, initCost)
 	}
 
 	for {
@@ -122,7 +147,7 @@ func distanceFieldWeighted(
 		// A bee moves from neighbor `prev` INTO `cur`, so entering an enemy wall at `cur`
 		// incurs wallStepCost (expected attacks to destroy + 1 step onto it).
 		stepCost := 1
-		if enemyWalls[cur] {
+		if enemyWalls[cur] && wallStepCost > 1 {
 			stepCost = wallStepCost
 		}
 		nextDist := curDist + stepCost

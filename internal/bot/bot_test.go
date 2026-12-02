@@ -3196,3 +3196,188 @@ func TestBotV105SeedGuardStunLockAndFFAMacro(t *testing.T) {
 		}
 	})
 }
+
+func TestBotV106HiveSiegeAntiStallAndModeScaling(t *testing.T) {
+	t.Run("2PCarryingBeeBreaksEnemyWallInThreeWallThreeBeeHiveSiege", func(t *testing.T) {
+		// Reproduces the heibote64053 2P hive blockade: our hive at (4,10) has 3 enemy walls
+		// on E/NE/SE and 3 enemy bees parked on W/NW/SW. Previously distToDeposit treated the
+		// 3 enemy-bee-occupied hexes as cost-0 deposit hexes, so carrying bees never attacked
+		// the enemy walls (wallAtk=0) and oscillated outside for 900 turns.
+		hexes := make(map[arena.Coords]*arena.Hex)
+		for r := 1; r <= 7; r++ {
+			for c := 4; c <= 16; c++ {
+				if ((r + c) & 1) != 0 {
+					continue
+				}
+				hexes[arena.Coords{Row: r, Col: c}] = &arena.Hex{Terrain: arena.TerrainEmpty}
+			}
+		}
+		hive := arena.Coords{Row: 4, Col: 10}
+		hexes[hive].Entity = &arena.Entity{Type: arena.EntityHive, Player: 0}
+		// 3 enemy walls on E, NE, SE of hive
+		hexes[hive.Neighbour(arena.DirE)].Entity = &arena.Entity{Type: arena.EntityWall, Player: 1}
+		hexes[hive.Neighbour(arena.DirNE)].Entity = &arena.Entity{Type: arena.EntityWall, Player: 1}
+		hexes[hive.Neighbour(arena.DirSE)].Entity = &arena.Entity{Type: arena.EntityWall, Player: 1}
+		// 3 enemy bees camped on W, NW, SW of hive
+		hexes[hive.Neighbour(arena.DirW)].Entity = &arena.Entity{Type: arena.EntityBee, Player: 1}
+		hexes[hive.Neighbour(arena.DirNW)].Entity = &arena.Entity{Type: arena.EntityBee, Player: 1}
+		hexes[hive.Neighbour(arena.DirSW)].Entity = &arena.Entity{Type: arena.EntityBee, Player: 1}
+		// Carrying bee standing adjacent to the E enemy wall (4,12) at (4,14)
+		carrierPos := arena.Coords{Row: 4, Col: 14}
+		hexes[carrierPos].Entity = &arena.Entity{Type: arena.EntityBee, Player: 0, HasFlower: true}
+
+		state := &arena.GameState{
+			NumPlayers:      2,
+			Turn:            120,
+			Rules:           defaultTestRules(),
+			PlayerResources: []uint{8, 20},
+			Hexes:           hexes,
+		}
+		orders := New().Decide(context.Background(), state, 0)
+		attackedWall := false
+		for _, o := range orders {
+			if o.Type == arena.OrderAttack && o.Coords == carrierPos {
+				dst := o.Coords.Neighbour(o.Direction)
+				if h := state.Hexes[dst]; h != nil && h.Entity != nil && h.Entity.Type == arena.EntityWall && h.Entity.Player == 1 {
+					attackedWall = true
+				}
+			}
+		}
+		if !attackedWall {
+			t.Fatalf("expected carrying bee at %v to ATTACK enemy wall blocking besieged hive, got %+v", carrierPos, orders)
+		}
+	})
+
+	t.Run("IdleEmptyBeesSweepStaleHexesInsteadOfSilentStallWhenPreservedFieldOccupied", func(t *testing.T) {
+		// Reproduces 3P/4P silent-stall losses: 0 frontiers, 1 known preserved 1-flower field
+		// occupied by an enemy bee, and our empty bee elsewhere with stale explored hexes.
+		// Pass D must still dispatch our idle empty bee to sweep stale hexes instead of emitting 0 orders.
+		b := New()
+		rules := defaultTestRules()
+		rules.FieldOfView = 2
+
+		// Turn 10: bee visits (4,14) and sees surrounding hexes.
+		t10 := &arena.GameState{
+			NumPlayers:      3,
+			Turn:            10,
+			Rules:           rules,
+			PlayerResources: []uint{50, 50, 50},
+			Hexes: map[arena.Coords]*arena.Hex{
+				{Row: 4, Col: 4}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 0}},
+				{Row: 4, Col: 6}:  {Terrain: arena.TerrainEmpty},
+				{Row: 4, Col: 8}:  {Terrain: arena.TerrainEmpty},
+				{Row: 4, Col: 10}: {Terrain: arena.TerrainEmpty},
+				{Row: 4, Col: 12}: {Terrain: arena.TerrainEmpty},
+				{Row: 4, Col: 14}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			},
+		}
+		b.Decide(context.Background(), t10, 0)
+
+		// Turn 30: bee is now at (4,6) near hive; (4,10) is a 1-flower preserved field occupied by an enemy
+		// (not adjacent to (4,6), so no local attack fires); (4,14) is out-of-FOV and stale (age 20 > 8).
+		// Previously Pass D was skipped because len(knownFields)>0.
+		t30 := &arena.GameState{
+			NumPlayers:      3,
+			Turn:            30,
+			Rules:           rules,
+			PlayerResources: []uint{50, 50, 50},
+			Hexes: map[arena.Coords]*arena.Hex{
+				{Row: 4, Col: 4}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 0}},
+				{Row: 4, Col: 6}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+				{Row: 4, Col: 8}:  {Terrain: arena.TerrainEmpty},
+				{Row: 4, Col: 10}: {Terrain: arena.TerrainField, Resources: 1, Entity: &arena.Entity{Type: arena.EntityBee, Player: 1}},
+				{Row: 3, Col: 5}:  {Terrain: arena.TerrainEmpty},
+				{Row: 5, Col: 5}:  {Terrain: arena.TerrainEmpty},
+				{Row: 3, Col: 7}:  {Terrain: arena.TerrainEmpty},
+				{Row: 5, Col: 7}:  {Terrain: arena.TerrainEmpty},
+			},
+		}
+		// Mark outer neighbors of (4,14) as OOB so there are no frontiers, isolating Pass D.
+		for _, n := range (arena.Coords{Row: 4, Col: 14}).Neighbours() {
+			if _, ok := b.mem.known[n]; !ok {
+				b.mem.outOfBounds[n] = true
+			}
+		}
+		for _, pos := range []arena.Coords{{Row: 4, Col: 10}, {Row: 4, Col: 12}} {
+			for _, n := range pos.Neighbours() {
+				if _, ok := b.mem.known[n]; !ok {
+					b.mem.outOfBounds[n] = true
+				}
+			}
+		}
+
+		orders := b.Decide(context.Background(), t30, 0)
+		moved := false
+		for _, o := range orders {
+			if o.Type == arena.OrderMove && o.Coords == (arena.Coords{Row: 4, Col: 6}) {
+				moved = true
+			}
+		}
+		if !moved {
+			t.Fatalf("expected idle empty bee at (4,6) to sweep stale hexes via Pass D instead of stalling, got %+v", orders)
+		}
+	})
+
+	t.Run("FourPlayerHighSurvivalRegrowthScalesPastOldSeventeenBeeCap", func(t *testing.T) {
+		// 4P Turn 220: 3 hives, 18 bees, 44 alive 1-flower regrowth fields (11 fields/player,
+		// 100% survival), 780 turns left, 60 flowers banked. Previously fieldCap capped 4P at 17 bees;
+		// confirmed high-survival 4P regrowth should keep scaling to contest 30-bee boomers.
+		hexes := make(map[arena.Coords]*arena.Hex)
+		for r := 0; r <= 12; r++ {
+			for c := 0; c <= 24; c++ {
+				if ((r + c) & 1) != 0 {
+					continue
+				}
+				hexes[arena.Coords{Row: r, Col: c}] = &arena.Hex{Terrain: arena.TerrainEmpty}
+			}
+		}
+		hives := []arena.Coords{{Row: 2, Col: 4}, {Row: 6, Col: 12}, {Row: 10, Col: 20}}
+		for _, hv := range hives {
+			hexes[hv].Entity = &arena.Entity{Type: arena.EntityHive, Player: 0}
+		}
+		// Keep E neighbor of each hive open for spawning.
+		openSpawn := map[arena.Coords]bool{
+			{Row: 2, Col: 6}: true, {Row: 6, Col: 14}: true, {Row: 10, Col: 22}: true,
+		}
+		placedBees := 0
+		for r := 0; r <= 12 && placedBees < 18; r++ {
+			for c := 0; c <= 24 && placedBees < 18; c++ {
+				p := arena.Coords{Row: r, Col: c}
+				h := hexes[p]
+				if h != nil && h.Entity == nil && !openSpawn[p] {
+					h.Entity = &arena.Entity{Type: arena.EntityBee, Player: 0}
+					placedBees++
+				}
+			}
+		}
+		placedFields := 0
+		for r := 0; r <= 12 && placedFields < 44; r++ {
+			for c := 0; c <= 24 && placedFields < 44; c++ {
+				p := arena.Coords{Row: r, Col: c}
+				h := hexes[p]
+				if h != nil && h.Entity == nil && !openSpawn[p] {
+					h.Terrain = arena.TerrainField
+					h.Resources = 1
+					placedFields++
+				}
+			}
+		}
+		state := &arena.GameState{
+			NumPlayers:      4,
+			Turn:            220,
+			Rules:           defaultTestRules(),
+			PlayerResources: []uint{60, 60, 60, 60},
+			Hexes:           hexes,
+		}
+		orders := New().Decide(context.Background(), state, 0)
+		spawns := 0
+		for _, o := range orders {
+			if o.Type == arena.OrderSpawn {
+				spawns++
+			}
+		}
+		if spawns == 0 {
+			t.Fatalf("expected high-survival 4P regrowth map at Turn 220 with 3 hives and 18 bees to keep spawning, got %+v", orders)
+		}
+	})
+}
