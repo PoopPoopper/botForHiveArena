@@ -1179,6 +1179,128 @@ func TestClientFetchesMapNameFromStatus(t *testing.T) {
 	}
 }
 
+type candidateMapNamesRecorder struct {
+	mu         sync.Mutex
+	candidates []string
+}
+
+func (r *candidateMapNamesRecorder) Decide(_ context.Context, _ *arena.GameState, _ int) []*arena.Order {
+	return nil
+}
+
+func (r *candidateMapNamesRecorder) SetCandidateMapNames(names []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.candidates = append([]string(nil), names...)
+}
+
+func TestClientStatusDiscoveryMultiGameOpaqueJoinIDAndWSRetry(t *testing.T) {
+	t.Run("MatchesNewestActiveSeatWhenJoinIDOpaque", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/join":
+				_, _ = io.WriteString(w, `{"id":1,"token":"tok-multi"}`)
+			case "/status":
+				_, _ = io.WriteString(w, `{"games":[
+					{"id":"pub-old-done","map":"random:111","createdDate":"2026-12-04T10:00:00Z","numPlayers":2,"players":["other","NPC"],"gameOver":true},
+					{"id":"pub-unrelated","map":"random:222","createdDate":"2026-12-04T12:00:00Z","numPlayers":2,"players":["alice","bob"],"gameOver":false},
+					{"id":"pub-older-active","map":"random:333","createdDate":"2026-12-04T11:00:00Z","numPlayers":2,"players":["alice","NPC"],"gameOver":false},
+					{"id":"pub-newest-match","map":"random:444","createdDate":"2026-12-04T12:05:00Z","numPlayers":2,"players":["alice","NPC"],"gameOver":false}
+				]}`)
+			case "/game":
+				_ = json.NewEncoder(w).Encode(arena.GameState{
+					NumPlayers:      2,
+					Turn:            0,
+					Rules:           arena.Rules{MaxTurns: 1000},
+					PlayerResources: []uint{0, 0},
+					Hexes:           map[arena.Coords]*arena.Hex{},
+					GameOver:        true,
+				})
+			case "/ws":
+				conn, rw, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", mockAccept(r.Header.Get("Sec-WebSocket-Key")))
+				_ = rw.Flush()
+				writeServerWSFrame(conn, true, opClose, nil)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		strat := &candidateMapNamesRecorder{}
+		c := New(srv.URL, "opaque-private-join-id", "NPC", srv.Client())
+		if err := c.Run(context.Background(), strat, budget.NewTracker(budget.DefaultConfig()), log.New(io.Discard, "", 0)); err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		strat.mu.Lock()
+		got := append([]string(nil), strat.candidates...)
+		strat.mu.Unlock()
+		if len(got) < 2 || got[0] != "random:444" || got[1] != "random:333" {
+			t.Fatalf("expected candidates [random:444 random:333 ...], got %v", got)
+		}
+	})
+
+	t.Run("RetriesStatusAfterWSConnectWhenInitialStatusFails", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			statusCalls int
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/join":
+				_, _ = io.WriteString(w, `{"id":0,"token":"tok-retry"}`)
+			case "/status":
+				mu.Lock()
+				statusCalls++
+				call := statusCalls
+				mu.Unlock()
+				if call == 1 {
+					http.Error(w, "busy", http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = io.WriteString(w, `{"games":[{"id":"pub-1","map":"random:999888","createdDate":"2026-12-04T12:10:00Z","numPlayers":3,"players":["NPC","opp1","opp2"],"gameOver":false}]}`)
+			case "/game":
+				_ = json.NewEncoder(w).Encode(arena.GameState{
+					NumPlayers:      3,
+					Turn:            0,
+					Rules:           arena.Rules{MaxTurns: 1000},
+					PlayerResources: []uint{0, 0, 0},
+					Hexes:           map[arena.Coords]*arena.Hex{},
+					GameOver:        true,
+				})
+			case "/ws":
+				conn, rw, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", mockAccept(r.Header.Get("Sec-WebSocket-Key")))
+				_ = rw.Flush()
+				writeServerWSFrame(conn, true, opClose, nil)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		strat := &candidateMapNamesRecorder{}
+		c := New(srv.URL, "opaque-join-2", "NPC", srv.Client())
+		if err := c.Run(context.Background(), strat, budget.NewTracker(budget.DefaultConfig()), log.New(io.Discard, "", 0)); err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		strat.mu.Lock()
+		got := append([]string(nil), strat.candidates...)
+		strat.mu.Unlock()
+		if len(got) == 0 || got[0] != "random:999888" {
+			t.Fatalf("expected post-WS retry to discover random:999888, got %v", got)
+		}
+	})
+}
+
 func readMaskedClientFrame(r io.Reader) (byte, []byte, error) {
 	var hdr [2]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {

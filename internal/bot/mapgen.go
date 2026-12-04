@@ -448,6 +448,7 @@ func verifyGeneratedMap(gm *generatedMap, state *arena.GameState, playerID int) 
 // was provided via /status.
 type symmetryModel struct {
 	locked          bool
+	partial4P       bool // true when 4P even-radius rot180 is locked while awaiting 4-way mirror resolution
 	disabled        bool
 	radius          int
 	parityShift     bool

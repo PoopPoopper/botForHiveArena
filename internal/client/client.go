@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -48,12 +49,26 @@ type MapNameSetter interface {
 	SetMapName(mapName string)
 }
 
+// CandidateMapNamesSetter is optionally implemented by strategies that can verify multiple
+// candidate map names from GET /status against Turn-0 FOV (useful on multi-game servers
+// where ARENA_GAME_ID is a private reserved-seat joinID).
+type CandidateMapNamesSetter interface {
+	SetCandidateMapNames(mapNames []string)
+}
+
+// statusGame matches SessionStatus in GET /status per GAME_SPEC.md.
+type statusGame struct {
+	ID          string   `json:"id"`
+	Map         string   `json:"map"`
+	CreatedDate string   `json:"createdDate"`
+	NumPlayers  int      `json:"numPlayers"`
+	Players     []string `json:"players"`
+	GameOver    bool     `json:"gameOver"`
+}
+
 // statusResponse matches GET /status per GAME_SPEC.md.
 type statusResponse struct {
-	Games []struct {
-		ID  string `json:"id"`
-		Map string `json:"map"`
-	} `json:"games"`
+	Games []statusGame `json:"games"`
 }
 
 // HTTPError represents a non-200 HTTP response from the arena server.
@@ -274,16 +289,35 @@ func (c *Client) Run(ctx context.Context, strategy Strategy, tracker *budget.Tra
 	}
 	logger.Printf("joined game=%s seat=%d name=%s", c.gameID, joined.ID, c.name)
 
-	// Best-effort, tightly bounded GET /status query to discover map name (e.g. "random:<seed>")
-	// before the first turn starts; silently ignored if unsupported or unavailable.
-	if setter, ok := strategy.(MapNameSetter); ok {
-		statusCtx, cancelStatus := context.WithTimeout(ctx, 250*time.Millisecond)
-		if mapName, found := c.fetchMapName(statusCtx); found {
-			setter.SetMapName(mapName)
-			logger.Printf("discovered map=%s via /status", mapName)
+	// Best-effort, tightly bounded GET /status query to discover map name(s) (e.g. "random:<seed>")
+	// before Turn 0 starts (uses zero cumulative turn budget). If the first attempt misses (e.g.
+	// transient timeout or lobby still populating), retry once right after ConnectWS succeeds.
+	mapDiscovered := false
+	tryDiscoverMap := func(timeout time.Duration) {
+		if mapDiscovered {
+			return
 		}
+		candSetter, hasCand := strategy.(CandidateMapNamesSetter)
+		singleSetter, hasSingle := strategy.(MapNameSetter)
+		if !hasCand && !hasSingle {
+			mapDiscovered = true
+			return
+		}
+		statusCtx, cancelStatus := context.WithTimeout(ctx, timeout)
+		names := c.fetchMapNames(statusCtx, joined.ID)
 		cancelStatus()
+		if len(names) == 0 {
+			return
+		}
+		mapDiscovered = true
+		if hasCand {
+			candSetter.SetCandidateMapNames(names)
+		} else {
+			singleSetter.SetMapName(names[0])
+		}
+		logger.Printf("discovered %d map candidate(s) via /status (primary=%s)", len(names), names[0])
 	}
+	tryDiscoverMap(500 * time.Millisecond)
 
 	wsCtx, cancelWS := context.WithTimeout(ctx, 15*time.Second)
 	ws, err := c.ConnectWS(wsCtx)
@@ -296,6 +330,9 @@ func (c *Client) Run(ctx context.Context, strategy Strategy, tracker *budget.Tra
 			_ = ws.Close()
 		}
 	}()
+	if !mapDiscovered {
+		tryDiscoverMap(350 * time.Millisecond)
+	}
 
 	lastPlayedTurn := -1
 	knownMaxTurns := uint(0)
@@ -559,40 +596,104 @@ func (c *Client) Run(ctx context.Context, strategy Strategy, tracker *budget.Tra
 	}
 }
 
-func (c *Client) fetchMapName(ctx context.Context) (string, bool) {
+func (c *Client) fetchMapNames(ctx context.Context, seatID int) []string {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.httpBase+"/status", nil)
 	if err != nil {
-		return "", false
+		return nil
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", false
+		return nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", false
+		return nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", false
+		return nil
 	}
 	var st statusResponse
 	if err := json.Unmarshal(body, &st); err != nil || len(st.Games) == 0 {
-		return "", false
+		return nil
 	}
-	// Exact public game ID match, or reserved-seat prefix match ("<publicID>-<seatHash>").
+
+	seen := make(map[string]bool, 4)
+	var out []string
+	addMap := func(m string) {
+		m = strings.TrimSpace(m)
+		if m != "" && !seen[m] && len(out) < 8 {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+
+	// Tier 1: Exact public game ID match, or reserved-seat prefix match ("<publicID>-<seatHash>").
 	for _, g := range st.Games {
 		if g.ID == c.gameID || (g.ID != "" && strings.HasPrefix(c.gameID, g.ID+"-")) {
-			if strings.TrimSpace(g.Map) != "" {
-				return strings.TrimSpace(g.Map), true
+			addMap(g.Map)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+
+	// Sort remaining games newest-first by CreatedDate (RFC3339 lexicographic order) so the
+	// freshly joined match is verified first on multi-game servers where c.gameID is a private joinID.
+	games := append([]statusGame(nil), st.Games...)
+	slices.SortStableFunc(games, func(a, b statusGame) int {
+		if a.GameOver != b.GameOver {
+			if !a.GameOver {
+				return -1
+			}
+			return 1
+		}
+		if a.CreatedDate != b.CreatedDate {
+			if a.CreatedDate > b.CreatedDate {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	// Tier 2: Active games where our exact seatID holds our bot name c.name.
+	if c.name != "" && seatID >= 0 {
+		for _, g := range games {
+			if g.GameOver {
+				continue
+			}
+			if seatID < len(g.Players) && g.Players[seatID] == c.name {
+				addMap(g.Map)
 			}
 		}
 	}
-	// On the ladder, each container pair runs a dedicated arena server with a single active game.
-	if len(st.Games) == 1 && strings.TrimSpace(st.Games[0].Map) != "" {
-		return strings.TrimSpace(st.Games[0].Map), true
+	// Tier 3: Active games where c.name appears in g.Players (e.g. seat order still populating).
+	if c.name != "" {
+		for _, g := range games {
+			if g.GameOver {
+				continue
+			}
+			if slices.Contains(g.Players, c.name) {
+				addMap(g.Map)
+			}
+		}
 	}
-	return "", false
+	// Tier 4: Single active game (or single total game) fallback on dedicated container servers.
+	if len(out) == 0 {
+		var active []statusGame
+		for _, g := range games {
+			if !g.GameOver && strings.TrimSpace(g.Map) != "" {
+				active = append(active, g)
+			}
+		}
+		if len(active) == 1 {
+			addMap(active[0].Map)
+		} else if len(games) == 1 {
+			addMap(games[0].Map)
+		}
+	}
+	return out
 }
 
 func (c *Client) probeGameOver(ctx context.Context, token string) bool {

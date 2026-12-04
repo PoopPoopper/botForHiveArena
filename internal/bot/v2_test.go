@@ -412,3 +412,244 @@ func TestV2StationaryHiveHarvesterNeverMovesAndEnemyBlockerDenies(t *testing.T) 
 		}
 	}
 }
+
+func TestV201CandidateMapNamesSelectsFOVVerifiedSeed(t *testing.T) {
+	const trueSeed int64 = 4826612787145169124
+	gm, ok := generateOfficialMap(context.Background(), 2, trueSeed)
+	if !ok {
+		t.Fatalf("generateOfficialMap failed for seed %d", trueSeed)
+	}
+	// Construct Turn-0 FOV-4 visible GameState around player 0's hive + 3 starting bees.
+	hivePos := gm.hiveCoords[0]
+	var origins []arena.Coords
+	origins = append(origins, hivePos)
+	origins = append(origins, gm.beeCoords[0]...)
+
+	hexes := make(map[arena.Coords]*arena.Hex)
+	for pos, terr := range gm.terrain {
+		visible := false
+		for _, o := range origins {
+			if pos.Distance(o) <= 4 {
+				visible = true
+				break
+			}
+		}
+		if !visible {
+			continue
+		}
+		h := &arena.Hex{Terrain: terr}
+		if terr == arena.TerrainField {
+			h.Resources = 8
+		}
+		hexes[pos] = h
+	}
+	hexes[hivePos].Entity = &arena.Entity{Type: arena.EntityHive, Player: 0}
+	for _, bp := range gm.beeCoords[0] {
+		hexes[bp].Entity = &arena.Entity{Type: arena.EntityBee, Player: 0}
+	}
+
+	state := &arena.GameState{
+		NumPlayers:      2,
+		Turn:            0,
+		Rules:           defaultTestRules(),
+		PlayerResources: []uint{0, 0},
+		Hexes:           hexes,
+	}
+
+	b := New()
+	b.SetCandidateMapNames([]string{
+		"random:1234567890",
+		"random:4826612787145169124",
+		"random:9876543210",
+	})
+	_ = b.Decide(context.Background(), state, 0)
+	if !b.mem.seedVerified {
+		t.Fatalf("expected SetCandidateMapNames to skip mismatched seed and verify true seed %d", trueSeed)
+	}
+	if len(b.mem.known) != len(gm.terrain) {
+		t.Fatalf("expected full reconstructed map (%d hexes), got %d", len(gm.terrain), len(b.mem.known))
+	}
+}
+
+func TestV201FourPlayerPartialSymmetryLocksRot180AndUpgrades(t *testing.T) {
+	// Find an official 4P map with even radius (12), where both 4P mirror conventions match
+	// single-quadrant Turn-0 FOV and share rot180 + exact OOB disc boundary.
+	var gm *generatedMap
+	for seed := int64(1); seed < 200; seed++ {
+		cand, ok := generateOfficialMap(context.Background(), 4, seed)
+		if ok && cand.radius%2 == 0 {
+			gm = cand
+			break
+		}
+	}
+	if gm == nil {
+		t.Fatalf("failed to find even-radius 4P generated map")
+	}
+
+	hivePos := gm.hiveCoords[0]
+	origins := append([]arena.Coords{hivePos}, gm.beeCoords[0]...)
+	hexes := make(map[arena.Coords]*arena.Hex)
+	for pos, terr := range gm.terrain {
+		for _, o := range origins {
+			if pos.Distance(o) <= 4 {
+				h := &arena.Hex{Terrain: terr}
+				if terr == arena.TerrainField {
+					h.Resources = 8
+				}
+				hexes[pos] = h
+				break
+			}
+		}
+	}
+	hexes[hivePos].Entity = &arena.Entity{Type: arena.EntityHive, Player: 0}
+	for _, bp := range gm.beeCoords[0] {
+		hexes[bp].Entity = &arena.Entity{Type: arena.EntityBee, Player: 0}
+	}
+
+	b := New()
+	state0 := &arena.GameState{
+		NumPlayers:      4,
+		Turn:            0,
+		Rules:           defaultTestRules(),
+		PlayerResources: []uint{0, 0, 0, 0},
+		Hexes:           hexes,
+	}
+	_ = b.Decide(context.Background(), state0, 0)
+	if !b.mem.sym.locked {
+		t.Fatalf("expected even-radius 4P symmetry to lock at least partial rot180 on Turn 0 (radius=%d, oob=%d)", gm.radius, len(b.mem.outOfBounds))
+	}
+	if b.mem.sym.radius != gm.radius {
+		t.Fatalf("locked wrong radius: got %d, want %d", b.mem.sym.radius, gm.radius)
+	}
+
+	// Reveal the entire map on Turn 10 and ensure partial 4P upgrades cleanly to full 4-way official symmetry.
+	fullHexes := make(map[arena.Coords]*arena.Hex, len(gm.terrain))
+	for pos, terr := range gm.terrain {
+		h := &arena.Hex{Terrain: terr}
+		if terr == arena.TerrainField {
+			h.Resources = 8
+		}
+		fullHexes[pos] = h
+	}
+	fullHexes[hivePos].Entity = &arena.Entity{Type: arena.EntityHive, Player: 0}
+	for _, bp := range gm.beeCoords[0] {
+		fullHexes[bp].Entity = &arena.Entity{Type: arena.EntityBee, Player: 0}
+	}
+	state10 := &arena.GameState{
+		NumPlayers:      4,
+		Turn:            10,
+		Rules:           defaultTestRules(),
+		PlayerResources: []uint{0, 0, 0, 0},
+		Hexes:           fullHexes,
+	}
+	_ = b.Decide(context.Background(), state10, 0)
+	if !b.mem.sym.locked || b.mem.sym.partial4P || len(b.mem.sym.syms) != 4 {
+		t.Fatalf("expected 4P symmetry to upgrade to full 4-way (locked=%v partial4P=%v syms=%d)", b.mem.sym.locked, b.mem.sym.partial4P, len(b.mem.sym.syms))
+	}
+}
+
+func TestV201DominantOpponentDeterministicAndThreePlayerBlockerSpread(t *testing.T) {
+	// Verify dominantOpponent is strictly deterministic and requires a real >= minLead gap.
+	tied := map[int]float64{1: 120.0, 2: 120.0}
+	for range 32 {
+		if got := dominantOpponent(tied, 12.0); got != -1 {
+			t.Fatalf("expected -1 for tied opponents, got %d", got)
+		}
+	}
+	closeGap := map[int]float64{1: 128.0, 2: 120.0}
+	if got := dominantOpponent(closeGap, 12.0); got != -1 {
+		t.Fatalf("expected -1 when lead < minLead, got %d", got)
+	}
+	clearLead := map[int]float64{1: 110.0, 2: 145.0}
+	for range 32 {
+		if got := dominantOpponent(clearLead, 12.0); got != 2 {
+			t.Fatalf("expected dominant opponent 2, got %d", got)
+		}
+	}
+
+	// Verify 3P Enemy Blockers spread across distinct opponents (1 per rival on pass 1)
+	// rather than stacking 2 blockers on one opponent while leaving the 3rd player uncontested.
+	b := New()
+	hexes := make(map[arena.Coords]*arena.Hex)
+	for r := 0; r <= 8; r++ {
+		for c := 0; c <= 20; c++ {
+			if ((r + c) & 1) != 0 {
+				continue
+			}
+			hexes[arena.Coords{Row: r, Col: c}] = &arena.Hex{Terrain: arena.TerrainEmpty}
+		}
+	}
+	// Own hive + 14 bees on left so maxBlockers >= 2.
+	hexes[arena.Coords{Row: 4, Col: 2}].Entity = &arena.Entity{Type: arena.EntityHive, Player: 0}
+	ownBeeCoords := []arena.Coords{
+		{Row: 4, Col: 0}, {Row: 3, Col: 1}, {Row: 5, Col: 1}, {Row: 3, Col: 3}, {Row: 5, Col: 3},
+		{Row: 2, Col: 2}, {Row: 6, Col: 2}, {Row: 2, Col: 4}, {Row: 6, Col: 4},
+		{Row: 4, Col: 6}, {Row: 3, Col: 7}, {Row: 5, Col: 7}, {Row: 4, Col: 8}, {Row: 4, Col: 10}, {Row: 2, Col: 6}, {Row: 6, Col: 6},
+	}
+	for _, bp := range ownBeeCoords {
+		hexes[bp].Entity = &arena.Entity{Type: arena.EntityBee, Player: 0}
+	}
+	// Opponent 1 hive at (1,17) with 2 alive adjacent fields; Opponent 2 hive at (7,17) with 2 alive adjacent fields.
+	hexes[arena.Coords{Row: 1, Col: 17}].Entity = &arena.Entity{Type: arena.EntityHive, Player: 1}
+	hexes[arena.Coords{Row: 1, Col: 15}].Terrain = arena.TerrainField
+	hexes[arena.Coords{Row: 1, Col: 15}].Resources = 6
+	hexes[arena.Coords{Row: 2, Col: 16}].Terrain = arena.TerrainField
+	hexes[arena.Coords{Row: 2, Col: 16}].Resources = 6
+
+	hexes[arena.Coords{Row: 7, Col: 17}].Entity = &arena.Entity{Type: arena.EntityHive, Player: 2}
+	hexes[arena.Coords{Row: 7, Col: 15}].Terrain = arena.TerrainField
+	hexes[arena.Coords{Row: 7, Col: 15}].Resources = 6
+	hexes[arena.Coords{Row: 6, Col: 16}].Terrain = arena.TerrainField
+	hexes[arena.Coords{Row: 6, Col: 16}].Resources = 6
+
+	// Dry map evidence so blockers activate cleanly.
+	for _, dp := range []arena.Coords{{Row: 0, Col: 8}, {Row: 0, Col: 10}, {Row: 0, Col: 12}, {Row: 8, Col: 8}, {Row: 8, Col: 10}, {Row: 8, Col: 12}} {
+		hexes[dp].Terrain = arena.TerrainField
+		hexes[dp].Resources = 0
+	}
+
+	state := &arena.GameState{
+		NumPlayers:      3,
+		Turn:            350,
+		Rules:           defaultTestRules(),
+		PlayerResources: []uint{120, 90, 95},
+		Hexes:           hexes,
+	}
+	b.mem.Update(state, 0)
+	b.mem.seedVerified = true
+
+	var ownBees []beeInfo
+	for _, bp := range ownBeeCoords {
+		ownBees = append(ownBees, beeInfo{pos: bp})
+	}
+	ownHives := []arena.Coords{{Row: 4, Col: 2}}
+	enemyHives := b.mem.knownEnemyHives()
+	knownFields := b.mem.knownFields()
+	staticBlocked := map[arena.Coords]bool{{Row: 4, Col: 2}: true, {Row: 1, Col: 17}: true, {Row: 7, Col: 17}: true}
+	occupied := make(map[arena.Coords]bool)
+	for pos, h := range hexes {
+		if h.Entity != nil {
+			occupied[pos] = true
+		}
+	}
+	pol := policyForGame(3)
+	rs := b.computeRoleState(
+		state, 0, ownBees, ownHives, nil, enemyHives, knownFields, nil, nil, staticBlocked, occupied, 3, 650, 0.5, pol,
+	)
+
+	blockedOwners := make(map[int]int)
+	for pos, r := range rs.roleByBee {
+		if r != roleEnemyBlocker {
+			continue
+		}
+		goal := rs.goalByBee[pos]
+		for _, eh := range enemyHives {
+			if goal.Distance(eh) == 1 {
+				blockedOwners[b.mem.enemyHiveOwner[eh]]++
+			}
+		}
+	}
+	if blockedOwners[1] < 1 || blockedOwners[2] < 1 {
+		t.Fatalf("expected 3P enemy blockers to spread across BOTH opponents (1 and 2), got blockedOwners=%v", blockedOwners)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"time"
 
 	"NPC/internal/arena"
 )
@@ -37,10 +38,10 @@ type mapMemory struct {
 	prevEnemyCarriers map[arena.Coords]prevEnemyCarry
 
 	// Early-round seed reconstruction & symmetry state.
-	pendingMapName string
-	seedAttempted  bool
-	seedVerified   bool
-	seedMap        *generatedMap
+	pendingMapNames []string
+	seedAttempted   bool
+	seedVerified    bool
+	seedMap         *generatedMap
 	sym            symmetryModel
 	startHive      arena.Coords
 	hasStartHive   bool
@@ -87,13 +88,29 @@ func (m *mapMemory) reset() {
 	m.initialized = false
 }
 
-// SetMapName records the map string (e.g., "random:4826612787145169124") for verified
+// SetMapName records a single map string (e.g., "random:4826612787145169124") for verified
 // early-round seed-based full map reconstruction.
 func (m *mapMemory) SetMapName(mapName string) {
 	if m == nil {
 		return
 	}
-	m.pendingMapName = mapName
+	if mapName == "" {
+		m.pendingMapNames = nil
+	} else {
+		m.pendingMapNames = []string{mapName}
+	}
+	m.seedAttempted = false
+	m.seedVerified = false
+	m.seedMap = nil
+}
+
+// SetCandidateMapNames records an ordered list of candidate map strings discovered via GET /status;
+// each candidate is verified 100% against Turn-0 FOV before applying.
+func (m *mapMemory) SetCandidateMapNames(mapNames []string) {
+	if m == nil {
+		return
+	}
+	m.pendingMapNames = append([]string(nil), mapNames...)
 	m.seedAttempted = false
 	m.seedVerified = false
 	m.seedMap = nil
@@ -229,14 +246,16 @@ func (m *mapMemory) UpdateWithContext(ctx context.Context, state *arena.GameStat
 		}
 	}
 
-	// Layer 1: Early-round verified seed-based full-map reconstruction (Turns 0..2).
-	if !m.seedAttempted && m.pendingMapName != "" && state.Turn <= 2 && (ctx == nil || ctx.Err() == nil) {
+	// Layer 1: Early-round verified seed-based full-map reconstruction (Turns 0..3).
+	if !m.seedAttempted && len(m.pendingMapNames) > 0 && state.Turn <= 3 && (ctx == nil || ctx.Err() == nil) {
 		m.tryApplySeedMap(ctx, state, playerID)
 	}
 
 	// Layer 2: Exact geometric symmetry inference & projection (fallback when seed unavailable).
+	// Allow up to Turn 60 to lock initial symmetry (and up to Turn 120 to upgrade even-radius 4P
+	// partial rot180 symmetry into full 4-way mirror symmetry once cross-quadrant terrain is seen).
 	if !m.seedVerified && !m.sym.disabled && state.NumPlayers > 1 && (ctx == nil || ctx.Err() == nil) {
-		if !m.sym.locked && state.Turn <= 12 {
+		if (!m.sym.locked && state.Turn <= 60) || (m.sym.partial4P && state.Turn <= 120) {
 			m.tryLockSymmetry(state)
 		}
 		if m.sym.locked {
@@ -253,23 +272,74 @@ func (m *mapMemory) UpdateWithContext(ctx context.Context, state *arena.GameStat
 			}
 		}
 
-		if state.Rules.RegrowInterval > 0 {
-			capFlowers := state.Rules.FieldFlowers
-			if capFlowers == 0 {
-				capFlowers = 8
+		capFlowers := state.Rules.FieldFlowers
+		if capFlowers == 0 {
+			capFlowers = 8
+		}
+		var enemyHiveList []arena.Coords
+		if state.NumPlayers > 1 && len(m.enemyHives) > 0 {
+			enemyHiveList = m.knownEnemyHives()
+		}
+		for pos, kh := range m.known {
+			if kh.lastSeenTurn == state.Turn || kh.terrain != arena.TerrainField {
+				continue
 			}
-			for pos, kh := range m.known {
-				if kh.lastSeenTurn == state.Turn || !kh.directlySeen {
-					continue
+			if !kh.directlySeen {
+				// Never-seen fields populated by verified seed mapgen start at capFlowers (8) on
+				// Turn 0, while enemies actively drain their own side. Gently decay unvisited
+				// enemy-side estimates (8 -> 2 by mid-game, -> 1 after Turn 160) so phantom
+				// 8-flower enemy-home fields never lure early hive anchors or mobile harvesters
+				// into enemy swarms, while keeping mid-map contesting active during early boom.
+				if m.seedVerified && state.NumPlayers > 1 && len(enemyHiveList) > 0 && kh.resources > 1 {
+					dEnemy := nearestDistance(pos, enemyHiveList)
+					dOwn := infDist
+					if m.hasStartHive {
+						dOwn = pos.Distance(m.startHive)
+					}
+					decayed := capFlowers
+					switch {
+					case dEnemy < dOwn || dEnemy <= 5:
+						if state.Turn > 35 {
+							drop := (state.Turn - 35) / 14
+							floorVal := uint(2)
+							if state.Turn >= 160 {
+								floorVal = 1
+							}
+							if drop >= capFlowers-floorVal {
+								decayed = floorVal
+							} else {
+								decayed = capFlowers - drop
+							}
+						}
+					case dEnemy <= dOwn+2:
+						if state.Turn > 90 {
+							drop := (state.Turn - 90) / 16
+							floorVal := uint(2)
+							if state.Turn >= 200 {
+								floorVal = 1
+							}
+							if drop >= capFlowers-floorVal {
+								decayed = floorVal
+							} else {
+								decayed = capFlowers - drop
+							}
+						}
+					}
+					if decayed < kh.resources {
+						kh.resources = decayed
+						kh.observedResources = decayed
+						m.known[pos] = kh
+					}
 				}
-				if kh.terrain != arena.TerrainField || kh.observedResources == 0 || kh.observedResources >= capFlowers {
-					continue
-				}
-				projected := m.projectedFieldResources(pos, kh, state.Turn, state.NumPlayers, state.Rules.RegrowInterval, capFlowers)
-				if kh.resources != projected {
-					kh.resources = projected
-					m.known[pos] = kh
-				}
+				continue
+			}
+			if state.Rules.RegrowInterval == 0 || kh.observedResources == 0 || kh.observedResources >= capFlowers {
+				continue
+			}
+			projected := m.projectedFieldResources(pos, kh, state.Turn, state.NumPlayers, state.Rules.RegrowInterval, capFlowers)
+			if kh.resources != projected {
+				kh.resources = projected
+				m.known[pos] = kh
 			}
 		}
 	}
@@ -279,24 +349,38 @@ func (m *mapMemory) UpdateWithContext(ctx context.Context, state *arena.GameStat
 }
 
 func (m *mapMemory) tryApplySeedMap(ctx context.Context, state *arena.GameState, playerID int) {
-	seed, ok := parseRandomMapSeed(m.pendingMapName)
-	if !ok {
-		m.seedAttempted = true
-		return
-	}
-	gm, generated := generateOfficialMap(ctx, state.NumPlayers, seed)
-	if !generated {
-		// If canceled by context on Turn 0, retry on Turn 1; otherwise mark attempted.
-		if ctx == nil || ctx.Err() == nil {
-			m.seedAttempted = true
+	deadline := time.Now().Add(15 * time.Millisecond)
+	var matchedMap *generatedMap
+	matchedSlot := -1
+
+	for _, name := range m.pendingMapNames {
+		if (ctx != nil && ctx.Err() != nil) || time.Now().After(deadline) {
+			// Budget hit before finishing candidates: retry next turn instead of marking attempted.
+			return
 		}
-		return
+		seed, ok := parseRandomMapSeed(name)
+		if !ok {
+			continue
+		}
+		gm, generated := generateOfficialMap(ctx, state.NumPlayers, seed)
+		if !generated {
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		if slot, verified := verifyGeneratedMap(gm, state, playerID); verified {
+			matchedMap = gm
+			matchedSlot = slot
+			break
+		}
 	}
 	m.seedAttempted = true
-	ownSlot, verified := verifyGeneratedMap(gm, state, playerID)
-	if !verified {
+	if matchedMap == nil {
 		return
 	}
+	gm := matchedMap
+	ownSlot := matchedSlot
 
 	m.seedVerified = true
 	m.seedMap = gm
@@ -374,7 +458,7 @@ func (m *mapMemory) tryLockSymmetry(state *arena.GameState) {
 			directCount++
 		}
 	}
-	if directCount < 28 || len(m.outOfBounds) < 6 {
+	if directCount < 28 || len(m.outOfBounds) < 2 {
 		return
 	}
 
@@ -385,10 +469,6 @@ func (m *mapMemory) tryLockSymmetry(state *arena.GameState) {
 	}
 
 	var matched []symCandidate
-	fourModes := []bool{false}
-	if state.NumPlayers == 4 {
-		fourModes = []bool{false, true}
-	}
 
 	for r := baseR; r <= baseR+2; r++ {
 		parityOpts := []bool{true}
@@ -447,6 +527,16 @@ func (m *mapMemory) tryLockSymmetry(state *arena.GameState) {
 				}
 			}
 
+			// On odd-radius 4P maps, parityShift UNIQUELY distinguishes official hive-arena
+			// (parityShift=true => fourPlayerSim=false) from local sim (parityShift=false => fourPlayerSim=true)!
+			fourModes := []bool{false}
+			if state.NumPlayers == 4 {
+				if r%2 == 1 {
+					fourModes = []bool{!pShift}
+				} else {
+					fourModes = []bool{false, true}
+				}
+			}
 			for _, fpSim := range fourModes {
 				syms := mapSymmetries(state.NumPlayers, fpSim)
 				// Verify every directly seen pair of symmetric hexes agrees on terrain.
@@ -479,23 +569,39 @@ func (m *mapMemory) tryLockSymmetry(state *arena.GameState) {
 		return
 	}
 	first := matched[0]
+	ambiguous4P := false
 	for _, c := range matched[1:] {
 		if c.radius != first.radius || c.parityShift != first.parityShift {
 			return
 		}
-		// For 4P, if both mirror conventions still match before seeing cross-quadrant terrain, wait.
 		if c.fourPlayerSim != first.fourPlayerSim {
+			ambiguous4P = true
+		}
+	}
+
+	var syms []func(mapCube) mapCube
+	if ambiguous4P {
+		// Both 4P mirror conventions share exact rot180 (-x,-y,-z) and exact outer OOB boundary!
+		// Lock rot180 immediately and upgrade to full 4-way symmetry once cross-quadrant terrain resolves it.
+		if m.sym.locked && m.sym.partial4P {
 			return
 		}
+		syms = []func(mapCube) mapCube{
+			func(c mapCube) mapCube { return c },
+			func(c mapCube) mapCube { return rotateCube(c, 3) },
+		}
+	} else {
+		syms = mapSymmetries(state.NumPlayers, first.fourPlayerSim)
 	}
 
 	m.sym = symmetryModel{
 		locked:        true,
+		partial4P:     ambiguous4P,
 		radius:        first.radius,
 		parityShift:   first.parityShift,
 		fourPlayerSim: first.fourPlayerSim,
 		numPlayers:    state.NumPlayers,
-		syms:          mapSymmetries(state.NumPlayers, first.fourPlayerSim),
+		syms:          syms,
 	}
 
 	// Mark exact outer disc boundary ring as out-of-bounds.
@@ -825,6 +931,52 @@ func (m *mapMemory) knownFields() []arena.Coords {
 	return out
 }
 
+// estimatedFieldsPerPlayer estimates total alive fields per player across the full map,
+// combining discovered fields with the empirical directly-seen field density over unexplored
+// hexes of the expected hex disc. In verified-seed mode (or once the map is fully known),
+// it returns the exact observed fields/player with zero distortion.
+func (m *mapMemory) estimatedFieldsPerPlayer(state *arena.GameState, aliveFields int, frontierCount int) float64 {
+	if state == nil {
+		return 0
+	}
+	np := float64(max(1, state.NumPlayers))
+	obsFPP := float64(aliveFields) / np
+	if m == nil || m.seedVerified || state.NumPlayers <= 1 || frontierCount < 6 {
+		return obsFPP
+	}
+	baseR := officialBaseRadius(state.NumPlayers)
+	if baseR < 5 {
+		return obsFPP
+	}
+	directHexes := 0
+	directAliveFields := 0
+	for _, kh := range m.known {
+		if !kh.directlySeen {
+			continue
+		}
+		directHexes++
+		if kh.terrain == arena.TerrainField && kh.resources > 0 {
+			directAliveFields++
+		}
+	}
+	if directHexes < 45 {
+		return obsFPP
+	}
+	estR := baseR + 1
+	if m.sym.locked && m.sym.radius >= baseR {
+		estR = m.sym.radius
+	}
+	totalDiscHexes := float64(1 + 3*estR*(estR+1))
+	knownHexes := float64(len(m.known))
+	if knownHexes >= totalDiscHexes {
+		return obsFPP
+	}
+	density := min(0.20, max(0.06, float64(directAliveFields)/float64(directHexes)))
+	unexplored := totalDiscHexes - knownHexes
+	estTotalFields := float64(aliveFields) + unexplored*density*0.80
+	return max(obsFPP, estTotalFields/np)
+}
+
 // fieldSurvivalStats returns (aliveFields, deadFields, survivalRatio) across all directly observed
 // TerrainField hexes in persistent memory so the bot can empirically distinguish regrowth-preserving
 // lobbies from scorched-earth seed-killing lobbies.
@@ -902,6 +1054,21 @@ func (m *mapMemory) totalObservedEnemyBees() int {
 		total += cnt
 	}
 	return total
+}
+
+// maxObservedEnemyBees returns the highest peak simultaneously observed bee count
+// of any single opponent seen so far in this match.
+func (m *mapMemory) maxObservedEnemyBees() int {
+	if m == nil || len(m.observedEnemyBees) == 0 {
+		return 0
+	}
+	best := 0
+	for _, cnt := range m.observedEnemyBees {
+		if cnt > best {
+			best = cnt
+		}
+	}
+	return best
 }
 
 func compareCoords(a, b arena.Coords) int {

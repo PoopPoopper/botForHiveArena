@@ -386,7 +386,8 @@ func (b *Bot) computeRoleState(
 	// -------------------------------------------------------------------------
 	// 2. Score-Based Passive Race Projection (Our Hive Harvesters vs Enemies).
 	// -------------------------------------------------------------------------
-	rs.ourProjected, rs.bestEnemyProjected, rs.winningPassiveRace = b.evaluatePassiveRace(
+	var oppProjByOwner map[int]float64
+	rs.ourProjected, rs.bestEnemyProjected, rs.winningPassiveRace, oppProjByOwner = b.evaluatePassiveRace(
 		state, playerID, ownBees, ownHives, enemyBees, enemyHives, hiveAdjFields, remoteAliveFields,
 	)
 
@@ -799,12 +800,22 @@ func (b *Bot) computeRoleState(
 	if allowEnemyBlockers {
 		type blockerSlot struct {
 			pos      arena.Coords
-			tier     int // 1=alive FIELD adj to enemy hive, 2=empty adj to enemy hive & enemy field, 3=other adj to enemy hive
+			owner    int
+			tier     int // 1=alive FIELD adj to enemy hive, 2=empty adj to enemy hive & enemy field
 			priority float64
 		}
+		// Identify a clearly leading opponent in multi-player games (deterministic, requiring a real
+		// >= 12-flower lead over the next rival so blockers never ping-pong between tied opponents!).
+		leadingOpp := dominantOpponent(oppProjByOwner, 12.0)
+
 		seenSlot := make(map[arena.Coords]bool)
 		var slots []blockerSlot
 		for _, eh := range enemyHives {
+			owner := b.mem.enemyHiveOwner[eh]
+			leaderBonus := 0.0
+			if pol.isFFA && owner >= 0 && owner == leadingOpp {
+				leaderBonus = 18.0
+			}
 			for _, n := range eh.Neighbours() {
 				if seenSlot[n] || !b.mem.isWalkable(n) || staticBlocked[n] || hiveAdjFieldSet[n] {
 					continue
@@ -822,8 +833,9 @@ func (b *Bot) computeRoleState(
 				if kh.terrain == arena.TerrainField && kh.resources > 0 {
 					slots = append(slots, blockerSlot{
 						pos:      n,
+						owner:    owner,
 						tier:     1,
-						priority: 100.0 + float64(kh.resources)*4.0,
+						priority: 100.0 + float64(kh.resources)*4.0 + leaderBonus,
 					})
 					continue
 				}
@@ -838,7 +850,7 @@ func (b *Bot) computeRoleState(
 					}
 				}
 				if adjEnemyField {
-					slots = append(slots, blockerSlot{pos: n, tier: 2, priority: 55.0})
+					slots = append(slots, blockerSlot{pos: n, owner: owner, tier: 2, priority: 55.0 + leaderBonus})
 				}
 			}
 		}
@@ -871,6 +883,7 @@ func (b *Bot) computeRoleState(
 
 		assignedBlockers := 0
 		usedBlockerSlot := make(map[arena.Coords]bool)
+		blockersByOwner := make(map[int]int, state.NumPlayers)
 
 		// First lock any unassigned empty bee ALREADY standing on a blocker slot!
 		for _, sl := range slots {
@@ -882,6 +895,9 @@ func (b *Bot) computeRoleState(
 				rs.lockedStationary[sl.pos] = true
 				usedBlockerSlot[sl.pos] = true
 				assignedBlockers++
+				if sl.owner >= 0 {
+					blockersByOwner[sl.owner]++
+				}
 
 				// While holding the enemy blocker tile, opportunistically steal adjacent carrying
 				// enemies in Phase C (never moving off the tile!).
@@ -905,43 +921,64 @@ func (b *Bot) computeRoleState(
 		}
 
 		// Dispatch mobile empty bees to open Tier 1 / Tier 2 blocker slots!
-		for _, sl := range slots {
-			if assignedBlockers >= maxBlockers {
-				break
+		// In 3P/FFA, spread blockers across distinct opponents (max 1 per opponent on pass 1)
+		// prioritizing the leading opponent so we never tunnel on a lagging opponent!
+		maxPerOwnerPass := maxBlockers
+		if pol.isFFA && maxBlockers >= 2 {
+			maxPerOwnerPass = 1
+		}
+		for pass := 0; pass < 2 && assignedBlockers < maxBlockers; pass++ {
+			limitOwner := maxPerOwnerPass
+			if pass == 1 {
+				limitOwner = maxBlockers
 			}
-			if usedBlockerSlot[sl.pos] || occupied[sl.pos] {
-				continue
-			}
-			// Before dry-map, only dispatch mobile blockers to Tier 1 (actual alive enemy-hive fields!)
-			// so we don't pull early harvesters away to stand on empty tiles.
-			if !rs.isDryMap && sl.tier > 1 {
-				continue
-			}
-			avail := unassignedEmpty()
-			if len(avail) == 0 {
-				break
-			}
-			bestIdx := -1
-			bestDist := infDist
-			for i, bee := range avail {
-				// Don't pull a bee standing on a rich harvestable field early.
-				if !rs.isDryMap {
-					if h := state.Hexes[bee.pos]; h != nil && h.Terrain == arena.TerrainField && h.Resources >= 2 {
-						continue
+			for _, sl := range slots {
+				if assignedBlockers >= maxBlockers {
+					break
+				}
+				if usedBlockerSlot[sl.pos] || occupied[sl.pos] {
+					continue
+				}
+				if sl.owner >= 0 && blockersByOwner[sl.owner] >= limitOwner {
+					continue
+				}
+				// Before dry-map, only dispatch mobile blockers to Tier 1 (actual alive enemy-hive fields!)
+				// so we don't pull early harvesters away to stand on empty tiles.
+				if !rs.isDryMap && sl.tier > 1 {
+					continue
+				}
+				avail := unassignedEmpty()
+				if len(avail) == 0 {
+					break
+				}
+				bestIdx := -1
+				bestDist := infDist
+				for i, bee := range avail {
+					// Don't pull a bee standing on a rich harvestable field early.
+					if !rs.isDryMap {
+						if h := state.Hexes[bee.pos]; h != nil && h.Terrain == arena.TerrainField && h.Resources >= 2 {
+							continue
+						}
+					}
+					d := bee.pos.Distance(sl.pos)
+					if bestIdx < 0 || d < bestDist || (d == bestDist && compareCoords(bee.pos, avail[bestIdx].pos) < 0) {
+						bestIdx = i
+						bestDist = d
 					}
 				}
-				d := bee.pos.Distance(sl.pos)
-				if bestIdx < 0 || d < bestDist || (d == bestDist && compareCoords(bee.pos, avail[bestIdx].pos) < 0) {
-					bestIdx = i
-					bestDist = d
+				if bestIdx >= 0 {
+					chosen := avail[bestIdx]
+					rs.roleByBee[chosen.pos] = roleEnemyBlocker
+					rs.goalByBee[chosen.pos] = sl.pos
+					usedBlockerSlot[sl.pos] = true
+					assignedBlockers++
+					if sl.owner >= 0 {
+						blockersByOwner[sl.owner]++
+					}
 				}
 			}
-			if bestIdx >= 0 {
-				chosen := avail[bestIdx]
-				rs.roleByBee[chosen.pos] = roleEnemyBlocker
-				rs.goalByBee[chosen.pos] = sl.pos
-				usedBlockerSlot[sl.pos] = true
-				assignedBlockers++
+			if !pol.isFFA {
+				break
 			}
 		}
 	}
@@ -1298,13 +1335,19 @@ func (b *Bot) computeRoleState(
 					}
 				}
 
-				// If no enemy bees are in FOV, patrol toward nearest enemy hive to intercept final deliveries!
+				// If no enemy bees are in FOV, patrol toward enemy hives (biasing toward a clearly
+				// leading opponent in 3P+ FFA so harassers disrupt the leader's final deliveries!).
 				if len(enemyHives) > 0 {
-					bestD := infDist
+					leadingOpp := dominantOpponent(oppProjByOwner, 12.0)
+					bestScore := -math.MaxFloat64
 					var bestEH arena.Coords
 					for _, eh := range enemyHives {
-						if d := bee.pos.Distance(eh); d < bestD {
-							bestD = d
+						sc := -float64(bee.pos.Distance(eh))
+						if pol.isFFA && leadingOpp >= 0 && b.mem.enemyHiveOwner[eh] == leadingOpp {
+							sc += 5.0
+						}
+						if sc > bestScore || (sc == bestScore && compareCoords(eh, bestEH) < 0) {
+							bestScore = sc
 							bestEH = eh
 						}
 					}
@@ -1337,9 +1380,10 @@ func (b *Bot) evaluatePassiveRace(
 	enemyHives []arena.Coords,
 	hiveAdjFields []arena.Coords,
 	remoteAliveFields []arena.Coords,
-) (ourProjected, bestEnemyProjected float64, winning bool) {
+) (ourProjected, bestEnemyProjected float64, winning bool, oppProj map[int]float64) {
+	oppProj = make(map[int]float64, max(1, state.NumPlayers-1))
 	if state == nil || state.NumPlayers <= 1 {
-		return float64(state.PlayerFlowers(playerID)), 0, false
+		return float64(state.PlayerFlowers(playerID)), 0, false, oppProj
 	}
 
 	ticksLeft := float64(fieldRemainingRegrowthTicks(state, 0, 0))
@@ -1403,7 +1447,8 @@ func (b *Bot) evaluatePassiveRace(
 	}
 
 	// Account for UNOCCUPIED remote alive patches: any remote patch NOT locked by our Collectors
-	// can still be harvested by opponents! Never passively HOLD while opponents farm open remote fields.
+	// can still be harvested by opponents! In 3P FFA, an uncontested leading 3rd player can capture
+	// up to ~80% of open remote patches, so keep the threshold conservative before HOLDing.
 	unoccupiedRemoteYield := 0.0
 	for _, rf := range remoteAliveFields {
 		if ownPos[rf] || seenEnemyField[rf] {
@@ -1417,9 +1462,9 @@ func (b *Bot) evaluatePassiveRace(
 	}
 	remoteSharePerOpp := unoccupiedRemoteYield * 0.90
 	if state.NumPlayers == 3 {
-		remoteSharePerOpp = unoccupiedRemoteYield * 0.65
+		remoteSharePerOpp = unoccupiedRemoteYield * 0.80
 	} else if state.NumPlayers >= 4 {
-		remoteSharePerOpp = unoccupiedRemoteYield * 0.45
+		remoteSharePerOpp = unoccupiedRemoteYield * 0.55
 	}
 
 	bestEnemyProjected = 0.0
@@ -1432,15 +1477,45 @@ func (b *Bot) evaluatePassiveRace(
 			fut = unownedFuture
 		}
 		proj := estScores[p] + fut + remoteSharePerOpp
+		oppProj[p] = estScores[p] + fut
 		if proj > bestEnemyProjected {
 			bestEnemyProjected = proj
 		}
 	}
 
-	// Require a comfortable safety cushion (+10 flowers) before passively holding remote patches.
-	const safetyMargin = 10.0
+	// Require a comfortable safety cushion (+10 in 2P, +16 in 3P+ FFA to protect against
+	// an unseen leading 3rd player scaling faster!) before passively holding remote patches.
+	safetyMargin := 10.0
+	if state.NumPlayers >= 3 {
+		safetyMargin = 16.0
+	}
 	winning = ourProjected > bestEnemyProjected+safetyMargin
-	return ourProjected, bestEnemyProjected, winning
+	return ourProjected, bestEnemyProjected, winning, oppProj
+}
+
+// dominantOpponent returns the player ID of the unique opponent leading the second-best
+// opponent by at least minLead projected flowers, or -1 if no clear leader exists.
+// Deterministic across Go map iteration orders.
+func dominantOpponent(oppProj map[int]float64, minLead float64) int {
+	if len(oppProj) < 2 {
+		return -1
+	}
+	bestOpp := -1
+	bestVal := -math.MaxFloat64
+	secondVal := -math.MaxFloat64
+	for opp, val := range oppProj {
+		if val > bestVal || (val == bestVal && opp < bestOpp) {
+			secondVal = bestVal
+			bestVal = val
+			bestOpp = opp
+		} else if val > secondVal {
+			secondVal = val
+		}
+	}
+	if bestOpp >= 0 && bestVal >= secondVal+minLead {
+		return bestOpp
+	}
+	return -1
 }
 
 // enemyThreatensFriendlyHarvesterOrCarrier reports whether an empty enemy bee at enemyPos

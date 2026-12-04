@@ -171,6 +171,15 @@ func (b *Bot) SetMapName(mapName string) {
 	b.mem.SetMapName(mapName)
 }
 
+// SetCandidateMapNames provides ordered candidate map names discovered from GET /status;
+// the first candidate passing 100% Turn-0 FOV verification is applied.
+func (b *Bot) SetCandidateMapNames(mapNames []string) {
+	if b == nil || b.mem == nil {
+		return
+	}
+	b.mem.SetCandidateMapNames(mapNames)
+}
+
 type beeInfo struct {
 	pos       arena.Coords
 	hasFlower bool
@@ -359,9 +368,23 @@ func (b *Bot) Decide(ctx context.Context, state *arena.GameState, playerID int) 
 	// 1B-HIVE. Evaluate immediate forward BUILD_HIVE BEFORE normal harvesting and role locking
 	// so a builder bee standing on a TerrainField at the center of a 4-6 field cluster converts
 	// into a hive immediately instead of harvesting and delaying construction.
-	richnessPerPlayer := float64(len(knownFields)+len(frontiers)/3) / float64(max(1, state.NumPlayers))
+	estFPPGlobal := b.mem.estimatedFieldsPerPlayer(state, len(knownFields), len(frontiers))
+	richnessPerPlayer := max(
+		float64(len(knownFields)+len(frontiers)/3)/float64(max(1, state.NumPlayers)),
+		estFPPGlobal,
+	)
 	targetHives := min(pol.maxTargetHives, max(2, int(richnessPerPlayer/pol.richnessHiveDivisor)))
-	if state.NumPlayers > 1 && len(knownFields) >= 24 {
+	_, deadFieldsAll, survAll := b.mem.fieldSurvivalStats()
+	survFactorAll := 1.0
+	if deadFieldsAll >= 3 || (state.NumPlayers >= 4 && deadFieldsAll >= 2) {
+		survFactorAll = survAll * survAll
+	}
+	leanFFAGlobal := isLeanFFALobby(state, b.mem, estFPPGlobal, survFactorAll, deadFieldsAll)
+	if state.NumPlayers == 2 && (len(knownFields) >= 24 || estFPPGlobal >= 12.0) {
+		targetHives = min(pol.maxTargetHives, max(targetHives, 4))
+	} else if state.NumPlayers == 3 && !leanFFAGlobal && estFPPGlobal >= 13.5 {
+		targetHives = min(pol.maxTargetHives, max(targetHives, 4))
+	} else if state.NumPlayers >= 4 && !leanFFAGlobal && (len(knownFields) >= 24 || estFPPGlobal >= 7.0) {
 		targetHives = min(pol.maxTargetHives, max(targetHives, 4))
 	}
 	minBeesNextHive := pol.minBeesForNextHive(len(ownHives))
@@ -3894,6 +3917,8 @@ func estimateMapSupply(
 	numPlayers := float64(state.NumPlayers)
 	opponents := float64(state.NumPlayers - 1)
 	fieldsPerPlayer := float64(est.activeFields) / max(1.0, numPlayers)
+	estFPPMap := mem.estimatedFieldsPerPlayer(state, est.activeFields, len(frontiers))
+	leanFFA := isLeanFFALobby(state, mem, estFPPMap, est.survivalFactor, deadFields)
 	frontierPerHex := 2.5 + 1.25*min(numPlayers, 6.0)
 	frontierDecay := 1.0 / (1.0 + float64(state.Turn)/120.0)
 	frontierCap := 65.0 * numPlayers
@@ -3901,9 +3926,17 @@ func estimateMapSupply(
 	est.baseSupply = est.currentSupply + frontierSupply
 
 	// Track realistic opponent macro scaling: smoothly ramp expected opponent bees on
-	// regrowth-preserving multiplayer maps without a cliff at 10 fields/player.
+	// regrowth-preserving multiplayer maps, while staying realistic in lean/scorched 3P+ FFA
+	// lobbies (so we don't hallucinate a 20-bee enemy army against lean 5-9 bee opponents).
+	// Keep !leanFFA estPerOpp keyed to observed fieldsPerPlayer so opponent army matches baseSupply!
+	obsOpp := float64(max(len(enemyBees), mem.totalObservedEnemyBees()))
 	estPerOpp := min(14.0, 3.0+float64(state.Turn)/15.0)
-	if est.survivalFactor >= 0.65 && ((state.NumPlayers == 2 && fieldsPerPlayer >= 6.5) || fieldsPerPlayer >= 9.0) {
+	if leanFFA {
+		obsPerOpp := obsOpp / max(1.0, opponents)
+		estPerOpp = min(9.5, max(obsPerOpp+1.5, 3.0+float64(state.Turn)/22.0))
+	} else if state.NumPlayers == 3 && estFPPMap < 11.5 {
+		estPerOpp = min(9.5, 3.0+float64(state.Turn)/18.0)
+	} else if est.survivalFactor >= 0.65 && ((state.NumPlayers == 2 && fieldsPerPlayer >= 6.5) || fieldsPerPlayer >= 9.0) {
 		richScale := min(1.0, max(0.5, (fieldsPerPlayer-5.0)/6.0))
 		perOppBoost := 16.0
 		if state.NumPlayers >= 4 {
@@ -3911,7 +3944,6 @@ func estimateMapSupply(
 		}
 		estPerOpp = min(14.0+perOppBoost*richScale, 3.0+float64(state.Turn)/10.0)
 	}
-	obsOpp := float64(max(len(enemyBees), mem.totalObservedEnemyBees()))
 	est.estOppBees = max(obsOpp, opponents*estPerOpp)
 
 	totalBees := float64(curBees) + est.estOppBees
@@ -4071,31 +4103,46 @@ func shouldSpawnBee(
 		}
 	}
 
+	_, deadFieldsAll, _ := mem.fieldSurvivalStats()
+	estFPPDensity := mem.estimatedFieldsPerPlayer(state, est.activeFields, len(frontiers))
+	estFPP := max(
+		fieldsPerPlayer+float64(min(10, len(frontiers)/(state.NumPlayers+1))),
+		estFPPDensity,
+	)
+	leanFFA := isLeanFFALobby(state, mem, estFPPDensity, est.survivalFactor, deadFieldsAll)
+
 	hiveCap := ownHiveCount*7 + 2
 	if ownHiveCount <= 1 {
-		if fieldsPerPlayer >= 7.0 || len(frontiers) >= 10 {
+		if estFPPDensity >= 7.0 || len(frontiers) >= 10 {
 			hiveCap = 12
 		} else {
 			hiveCap = 8
 		}
-	} else if fieldsPerPlayer >= 5.0 && est.survivalFactor >= 0.50 {
-		richFrac := min(1.0, max(0.0, (fieldsPerPlayer-4.0)/5.0))
+	} else if estFPPDensity >= 5.0 && est.survivalFactor >= 0.50 {
+		richFrac := min(1.0, max(0.0, (estFPPDensity-4.0)/5.0))
 		perHive := 6.5 + 3.5*richFrac*est.survivalFactor
 		hiveCap = max(ownHiveAdjAlive*2+4, int(float64(ownHiveCount)*perHive)+2)
 	}
-	estFPP := fieldsPerPlayer + float64(min(10, len(frontiers)/(state.NumPlayers+1)))
 	highSurvival4P := state.NumPlayers >= 4 && state.Turn >= 120 && est.survivalFactor >= 0.72 &&
-		fieldsPerPlayer >= 6.0 && ownHiveCount >= 2
+		estFPPDensity >= 6.0 && ownHiveCount >= 2 && !leanFFA
 	var fieldCap int
 	if pol.is2P && est.survivalFactor >= 0.55 {
 		// In 2P regrowth ranching, support enough bees to lock all own hive harvesters,
 		// bodyguard ring, enemy blockers, and remote collectors.
 		fieldCap = max(ownHiveAdjAlive+8, int(estFPP*1.75*(0.65+0.35*est.survivalFactor))+4)
+	} else if leanFFA {
+		// Lean/scorched 3P+ FFA lobby: keep army disciplined so we convert superior foraging into
+		// 1st-place finishes instead of overspending 50+ flowers on idle surplus bees.
+		fieldCap = max(ownHiveAdjAlive+3, int(estFPPDensity*0.90*(0.60+0.40*est.survivalFactor))+1)
+	} else if state.NumPlayers == 3 && estFPPDensity < 11.5 {
+		// Sparse 3P map (< ~35 fields total): stay disciplined so we don't overspend 50+ flowers
+		// on bees that cannot pay back their 6-flower cost on tight 3-player resource budgets.
+		fieldCap = max(ownHiveAdjAlive+4, int(estFPPDensity*1.05*(0.55+0.45*est.survivalFactor))+2)
 	} else if highSurvival4P {
 		fieldCap = max(ownHiveAdjAlive+6, int(estFPP*1.90*(0.55+0.45*est.survivalFactor))+4)
-	} else if pol.isFFA && est.survivalFactor >= 0.72 && fieldsPerPlayer >= 7.5 && ownHiveCount >= 2 {
+	} else if pol.isFFA && est.survivalFactor >= 0.72 && estFPPDensity >= 7.5 && ownHiveCount >= 2 {
 		fieldCap = max(ownHiveAdjAlive+6, int(estFPP*1.45*(0.55+0.45*est.survivalFactor))+3)
-	} else if fieldsPerPlayer >= 8.0 {
+	} else if estFPPDensity >= 8.0 {
 		fieldCap = max(6, int(estFPP*0.95*(0.55+0.45*est.survivalFactor))+2)
 	} else {
 		fieldCap = max(6, int(fieldsPerPlayer*1.15*(0.55+0.45*est.survivalFactor))+min(6, len(frontiers)/(state.NumPlayers+1))+1)
@@ -4103,7 +4150,7 @@ func shouldSpawnBee(
 	supplyDivisor := max(2.0, numPlayers*0.80+0.9)
 	if highSurvival4P {
 		supplyDivisor = max(2.0, numPlayers*0.52+0.75)
-	} else if state.NumPlayers >= 4 && est.survivalFactor >= 0.70 {
+	} else if state.NumPlayers >= 4 && est.survivalFactor >= 0.70 && !leanFFA {
 		supplyDivisor = max(2.0, numPlayers*0.68+0.9)
 	}
 	supplyScaledCap := int(totalSupply/(cost*supplyDivisor)) + 2
@@ -4116,10 +4163,21 @@ func shouldSpawnBee(
 	// expansion/control squad so locking stationary Hive Harvesters never freezes our economy!
 	if ownHiveAdjAlive > 0 && est.survivalFactor >= 0.50 && remTurns >= 220 {
 		desiredFloor := ownHiveAdjAlive + 6
-		if pol.is2P && fieldsPerPlayer >= 8.0 {
-			desiredFloor = ownHiveAdjAlive + 10
-		} else if fieldsPerPlayer >= 8.0 {
+		switch {
+		case pol.is2P:
+			if estFPPDensity >= 8.0 {
+				desiredFloor = ownHiveAdjAlive + 10
+			}
+		case leanFFA:
+			desiredFloor = ownHiveAdjAlive + 2
+		case state.NumPlayers == 3 && estFPPDensity < 11.0:
+			desiredFloor = ownHiveAdjAlive + 2
+		case state.NumPlayers == 3 && estFPPDensity < 14.0:
+			desiredFloor = ownHiveAdjAlive + 4
+		case estFPPDensity >= 8.0:
 			desiredFloor = ownHiveAdjAlive + 8
+		default:
+			desiredFloor = ownHiveAdjAlive + 6
 		}
 		if curBees < min(maxBees, desiredFloor) {
 			return true
@@ -4144,6 +4202,32 @@ func shouldSpawnBee(
 
 	expectedMarginalReturn := min(marginalShareGain, maxPhysicalGain)
 	return expectedMarginalReturn > cost*1.08
+}
+
+// isLeanFFALobby detects 3P+ FFA lobbies where opponents are either draining/killing fields
+// (scorched-earth) or operating lean low-bee economies (e.g., 4-9 bees/player with field
+// attrition), so our bot stays economically disciplined instead of overspending 50+ flowers
+// on excess bees and hives. Never triggers on 100%-regrowth booming 4P/6P lobbies.
+func isLeanFFALobby(
+	state *arena.GameState,
+	mem *mapMemory,
+	estFPP float64,
+	survFactor float64,
+	deadFields int,
+) bool {
+	if state == nil || state.NumPlayers < 3 {
+		return false
+	}
+	if deadFields >= 3 && survFactor < 0.72 {
+		return true
+	}
+	if state.Turn >= 110 && mem != nil && deadFields >= 2 {
+		maxObs := mem.maxObservedEnemyBees()
+		if maxObs >= 4 && maxObs <= 9 && (survFactor < 0.85 || estFPP < 12.5) {
+			return true
+		}
+	}
+	return false
 }
 
 // scoreForwardHiveSite evaluates the net strategic & economic value of placing a forward hive
@@ -4244,6 +4328,26 @@ func scoreForwardHiveSite(
 		return 0, false
 	}
 
+	// Guard against blind suicide anchors deep inside unseen enemy territory (when verified-seed
+	// or symmetry projection exposes symmetric enemy-home clusters at Turn 0 with huge oldDist):
+	// never march blindly onto an UNSEEN (!directlySeen) hex strictly closer to an enemy hive
+	// than to our own hives for Hive #2, and penalize blind unseen enemy-half anchors thereafter.
+	// Directly observed mid-map clusters stay fully contestable!
+	enemyTerrPenalty := 0.0
+	if mem.seedVerified && state.NumPlayers > 1 && len(enemyHives) > 0 && len(ownHives) > 0 {
+		posKH, hasPosKH := mem.known[pos]
+		if !hasPosKH || !posKH.directlySeen {
+			dOwnHive := nearestDistance(pos, ownHives)
+			dEnemyHive := nearestDistance(pos, enemyHives)
+			if ownHiveCount == 1 && dEnemyHive < dOwnHive {
+				return 0, false
+			}
+			if dEnemyHive < dOwnHive {
+				enemyTerrPenalty = float64(dOwnHive-dEnemyHive) * 16.0
+			}
+		}
+	}
+
 	horizon := est.estDepletionTurns
 	setupTurns := min(6.0, float64(depDist)*0.5)
 	effectiveHorizon := horizon - setupTurns
@@ -4255,7 +4359,11 @@ func scoreForwardHiveSite(
 	hiveCost := float64(rules.HiveCost)
 	totalCost := float64(rules.HiveCost + rules.BeeCost)
 	requiredSavings := max(hiveCost*1.35, totalCost)
-	if state.NumPlayers > 1 && (fieldsPerPlayer >= 6.5 || frontiersPerPlayer >= 5.0 || newAdjFields >= 3) {
+	_, deadFieldsHive, _ := mem.fieldSurvivalStats()
+	estFPPHive := mem.estimatedFieldsPerPlayer(state, est.activeFields, len(frontiers))
+	if isLeanFFALobby(state, mem, estFPPHive, est.survivalFactor, deadFieldsHive) && newAdjFields < 3 {
+		requiredSavings = max(hiveCost*1.55, totalCost+3.0)
+	} else if state.NumPlayers > 1 && (estFPPHive >= 6.5 || frontiersPerPlayer >= 5.0 || newAdjFields >= 3) {
 		requiredSavings = max(hiveCost*1.10, totalCost)
 	}
 
@@ -4448,7 +4556,7 @@ func scoreForwardHiveSite(
 		oldCapacity := min(clusterSupply, float64(harvesters+1)*horizon/oldAvgCycle)
 		netGain = min(reachableNew-oldCapacity, distanceSavingsValue) - requiredSavings
 	} else {
-		netGain = distanceSavingsValue + infraBonus + adjFieldValue + chokeBonus - requiredSavings
+		netGain = distanceSavingsValue + infraBonus + adjFieldValue + chokeBonus - requiredSavings - enemyTerrPenalty
 	}
 	if netGain <= 0 {
 		return 0, false
