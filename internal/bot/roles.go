@@ -1,0 +1,1463 @@
+package bot
+
+import (
+	"cmp"
+	"math"
+	"slices"
+
+	"NPC/internal/arena"
+)
+
+type beeRole uint8
+
+const (
+	roleNone beeRole = iota
+	roleHiveHarvester
+	roleHiveHarvesterRecruit
+	roleCollector
+	roleCourier
+	roleEnemyBlocker
+	roleBodyguard
+	roleHarasser
+)
+
+type relayPlan struct {
+	collectorPos arena.Coords
+	harvestNow   bool
+	couriers     []arena.Coords // empty adjacent bees executing Phase C relay-take ATTACK
+	escortStuns  []scoredOrder  // adjacent bees executing Phase B stun ATTACK on enemy next to collector
+}
+
+// roleState holds the per-turn role assignments and pre-classified actions produced by
+// the v2.0.0 Role Assignment & Endgame State Machine.
+type roleState struct {
+	roleByBee          map[arena.Coords]beeRole
+	goalByBee          map[arena.Coords]arena.Coords
+	lockedStationary   map[arena.Coords]bool
+	harvesterDeposits  []*arena.Order // threatened deposits go in urgentDeposits, safe in safeDeposits
+	harvesterThreatDep []*arena.Order
+	harvesterHarvests  []*arena.Order // placed at the VERY END of Phase C
+	phaseBStuns        []scoredOrder  // urgent crowd control stuns (strictly Phase B)
+	idleHarassStuns    []scoredOrder  // low-priority idle stationary pokes (tail after Phase C)
+	phaseCSteals       []scoredOrder  // opportunistic steals (strictly Phase C)
+	relayPlans         []relayPlan    // Phase C1 collector harvest -> Phase C2 courier relay-take
+	winningPassiveRace bool
+	isDryMap           bool
+	isEndgame          bool
+	ourProjected       float64
+	bestEnemyProjected float64
+}
+
+func newRoleState(numBees int) *roleState {
+	return &roleState{
+		roleByBee:        make(map[arena.Coords]beeRole, numBees),
+		goalByBee:        make(map[arena.Coords]arena.Coords, numBees),
+		lockedStationary: make(map[arena.Coords]bool, numBees),
+	}
+}
+
+// computeRoleState executes the deterministic v2.0.0 role assignment and endgame state machine:
+//  1. Stationary Hive Harvesters (never move once on an alive hive-adjacent FIELD)
+//  2. Score-based passive race projection (our Hive Harvesters vs enemy Hive Harvesters)
+//  3. Remote Patch Collectors (never move once locked; HOLD when winning passive race,
+//     or activate 1..3 patches with 2+ couriers + Phase B stun + Phase C same-turn relay)
+//  4. Enemy Hive Denial Blockers (occupy tiles on/next to enemy hive flower patches)
+//  5. Bodyguard Ring around our stationary Hive Harvesters
+//  6. Endgame Harassers (steal, delay, and body-block enemy deliveries)
+func (b *Bot) computeRoleState(
+	state *arena.GameState,
+	playerID int,
+	ownBees []beeInfo,
+	ownHives []arena.Coords,
+	enemyBees []enemyBeeInfo,
+	enemyHives []arena.Coords,
+	knownFields []arena.Coords,
+	frontiers []arena.Coords,
+	distToDeposit map[arena.Coords]int,
+	staticBlocked map[arena.Coords]bool,
+	occupied map[arena.Coords]bool,
+	targetHives int,
+	remTurns uint,
+	stunChance float64,
+	pol botPolicy,
+) *roleState {
+	rs := newRoleState(len(ownBees))
+	if state == nil || len(ownBees) == 0 {
+		return rs
+	}
+
+	if b.lockedHarvesters == nil {
+		b.lockedHarvesters = make(map[arena.Coords]bool, 32)
+	}
+	if b.lockedCollectors == nil {
+		b.lockedCollectors = make(map[arena.Coords]bool, 32)
+	}
+	if b.activeCollectors == nil {
+		b.activeCollectors = make(map[arena.Coords]bool, 8)
+	}
+
+	ownBeeMap := make(map[arena.Coords]beeInfo, len(ownBees))
+	for _, bee := range ownBees {
+		ownBeeMap[bee.pos] = bee
+	}
+	enemyBeeMap := make(map[arena.Coords]enemyBeeInfo, len(enemyBees))
+	for _, eb := range enemyBees {
+		enemyBeeMap[eb.pos] = eb
+	}
+
+	// Classify alive hive-adjacent fields vs remote fields (both alive and dried-out).
+	hiveAdjFieldSet := make(map[arena.Coords]bool, len(ownHives)*6)
+	var hiveAdjFields []arena.Coords
+	var remoteAliveFields []arena.Coords
+	richRemoteFields := 0
+	openRichHiveAdj := 0
+
+	for _, f := range knownFields {
+		kh, ok := b.mem.known[f]
+		if !ok || kh.terrain != arena.TerrainField || kh.resources == 0 {
+			continue
+		}
+		if isAdjacentToCoords(f, ownHives) {
+			if !hiveAdjFieldSet[f] {
+				hiveAdjFieldSet[f] = true
+				hiveAdjFields = append(hiveAdjFields, f)
+				if kh.resources >= 2 && !occupied[f] {
+					openRichHiveAdj++
+				}
+			}
+		} else {
+			remoteAliveFields = append(remoteAliveFields, f)
+			if kh.resources >= 2 {
+				richRemoteFields++
+			}
+		}
+	}
+	totalKnownRemoteFields := 0
+	deadRemoteFields := 0
+	for pos, kh := range b.mem.known {
+		if kh.terrain == arena.TerrainField && !isAdjacentToCoords(pos, ownHives) {
+			totalKnownRemoteFields++
+			if kh.resources == 0 {
+				deadRemoteFields++
+			}
+		}
+	}
+	slices.SortFunc(hiveAdjFields, compareCoords)
+	slices.SortFunc(remoteAliveFields, compareCoords)
+
+	// "Dry map": most remote flower patches are genuinely dried out (dead=0) OR only a small
+	// number of remote patches remain alive that our spare bees can actually lock/control.
+	// Never falsely mark a map with 15+ alive regrowing remote fields as "dry" just because
+	// they sit at 1-flower between regrowth ticks — otherwise our mobile bees freeze while
+	// opponents harvest all remaining unoccupied remote fields!
+	mapWellKnown := b.mem.seedVerified || len(frontiers) <= 6 || totalKnownRemoteFields >= 8
+	spareBeyondHiveAdj := max(0, len(ownBees)-len(hiveAdjFields))
+	mostlyDeadRemote := totalKnownRemoteFields >= 4 && deadRemoteFields*2 >= totalKnownRemoteFields && richRemoteFields <= 3
+	manageableRemote := (b.mem.seedVerified || len(frontiers) == 0) &&
+		len(remoteAliveFields) <= max(4, spareBeyondHiveAdj) && richRemoteFields <= 2 && state.Turn >= 180
+	rs.isDryMap = state.NumPlayers > 1 && len(ownBees) >= 4 && mapWellKnown && state.Turn >= 60 &&
+		(mostlyDeadRemote || manageableRemote || (remTurns <= 240 && richRemoteFields <= 2 && len(remoteAliveFields) <= max(6, spareBeyondHiveAdj+2)))
+
+	maxTurns := state.Rules.MaxTurns
+	if maxTurns == 0 {
+		maxTurns = 1000
+	}
+	endgameWindow := min(uint(250), maxTurns/4)
+	rs.isEndgame = state.NumPlayers > 1 && state.Turn >= 60 &&
+		(remTurns <= endgameWindow || (rs.isDryMap && state.Turn >= max(uint(180), maxTurns/5)))
+
+	// -------------------------------------------------------------------------
+	// 1. Refresh & Lock Stationary Hive Harvesters (never move while alive!).
+	// -------------------------------------------------------------------------
+	for pos := range b.lockedHarvesters {
+		if _, hasOwn := ownBeeMap[pos]; !hasOwn || !hiveAdjFieldSet[pos] {
+			delete(b.lockedHarvesters, pos)
+		}
+	}
+	// Promote any locked collector that is now adjacent to a newly built own hive.
+	for pos := range b.lockedCollectors {
+		if _, hasOwn := ownBeeMap[pos]; !hasOwn {
+			delete(b.lockedCollectors, pos)
+			continue
+		}
+		if hiveAdjFieldSet[pos] {
+			delete(b.lockedCollectors, pos)
+			b.lockedHarvesters[pos] = true
+			continue
+		}
+		kh, ok := b.mem.known[pos]
+		if !ok || kh.terrain != arena.TerrainField || kh.resources == 0 {
+			delete(b.lockedCollectors, pos)
+		}
+	}
+
+	// Keep enough mobile bees during early/mid expansion so locking stationary Hive Harvesters
+	// NEVER starves early-game foraging, scouting, or hive expansion!
+	// Once rich remote patches are harvested down (or Turn >= 240 / isDryMap), ramp to 100%
+	// stationary coverage of every alive hive-adjacent field.
+	minMobileBees := 0
+	if state.NumPlayers > 1 && !rs.isDryMap {
+		switch {
+		case state.Turn < 160 && richRemoteFields >= 8:
+			minMobileBees = max(6, (len(ownBees)*2)/3)
+		case state.Turn < 220 && richRemoteFields >= 4:
+			minMobileBees = max(5, len(ownBees)/2)
+		case len(ownHives) < targetHives && state.Turn < 240 && richRemoteFields >= 2:
+			minMobileBees = max(3, len(ownBees)/3)
+		}
+	} else if state.NumPlayers <= 1 && richRemoteFields >= 2 {
+		minMobileBees = max(1, len(ownBees)/2)
+	}
+
+	hiveTicks := fieldRemainingRegrowthTicks(state, 0, 0)
+	turnsUntilRegrow := turnsUntilNextRegrow(state)
+
+	// Lock any bee standing on an alive hive-adjacent FIELD while respecting minMobileBees!
+	// Note: during early expansion, an unlocked bee standing on a rich (res >= 2) hive-adjacent
+	// field STILL harvests 8->1 in place via step 1B (highest harvestScore on the board!) and
+	// then stays mobile to boom our economy instead of sitting idle for 38 turns on a 1-flower seed.
+	// Once locked into b.lockedHarvesters, that bee NEVER moves off its hive-adjacent tile!
+	for _, f := range hiveAdjFields {
+		if b.lockedHarvesters[f] {
+			continue
+		}
+		bee, hasBee := ownBeeMap[f]
+		if !hasBee {
+			continue
+		}
+		h := state.Hexes[f]
+		res := b.mem.known[f].resources
+		if h != nil {
+			res = h.Resources
+		}
+		if state.NumPlayers <= 1 {
+			if res >= 2 || bee.hasFlower || richRemoteFields == 0 || hiveTicks == 0 {
+				b.lockedHarvesters[f] = true
+			}
+			continue
+		}
+		// Never violate minMobileBees during early/mid expansion!
+		if len(b.lockedHarvesters)+minMobileBees >= len(ownBees) {
+			continue
+		}
+		harvNow := res > 0 && canCompleteHarvestCycle(state, 0, 0) &&
+			harvestableAmount(state, b.mem, f, res, 0, hiveTicks, ownHives, enemyBees, enemyHives) > 0
+		if res >= 2 || bee.hasFlower || harvNow {
+			b.lockedHarvesters[f] = true
+			continue
+		}
+		// 1-flower preserved seed next to our hive:
+		// Don't prematurely lock our last free bee onto a non-imminent 1-flower seed when an open
+		// richer (res >= 2) hive-adjacent field sits unharvested right next to the hive!
+		if openRichHiveAdj > 0 && turnsUntilRegrow > 4 && len(b.lockedHarvesters)+openRichHiveAdj+minMobileBees >= len(ownBees) {
+			continue
+		}
+		b.lockedHarvesters[f] = true
+	}
+
+	// Track which Phase B stun targets already have an attacker so we don't over-dogpile.
+	phaseBTargetCount := make(map[arena.Coords]int)
+	phaseCTargetCount := make(map[arena.Coords]int)
+
+	// Precompute which locked Hive Harvesters are actively carrying or harvesting this turn
+	// so bodyguards and neighbor harvesters prioritize protecting active harvesters.
+	activeHarvThisTurn := make(map[arena.Coords]bool, len(b.lockedHarvesters))
+	var lockedHarvList []arena.Coords
+	for pos := range b.lockedHarvesters {
+		lockedHarvList = append(lockedHarvList, pos)
+		bee := ownBeeMap[pos]
+		if bee.hasFlower {
+			activeHarvThisTurn[pos] = true
+			continue
+		}
+		h := state.Hexes[pos]
+		if h != nil && h.Terrain == arena.TerrainField && h.Resources > 0 && canCompleteHarvestCycle(state, 0, 0) &&
+			harvestableAmount(state, b.mem, pos, h.Resources, 0, hiveTicks, ownHives, enemyBees, enemyHives) > 0 {
+			activeHarvThisTurn[pos] = true
+		}
+	}
+	slices.SortFunc(lockedHarvList, compareCoords)
+
+	// Emit actions for all locked stationary Hive Harvesters.
+	// Note: carrying Hive Harvesters already had their deposit emitted in step 1A of Decide
+	// (classified into threatened vs safe deposits), so we only lock them here and skip duplicate emission.
+	for _, pos := range lockedHarvList {
+		bee := ownBeeMap[pos]
+		rs.roleByBee[pos] = roleHiveHarvester
+		rs.lockedStationary[pos] = true
+
+		if bee.hasFlower {
+			continue
+		}
+
+		// Empty stationary Hive Harvester: harvest in Phase C when harvestableAmount > 0
+		// (covers res >= 2, final endgame drain hiveTicks == 0, and final contested regrowth tick!).
+		if activeHarvThisTurn[pos] {
+			rs.harvesterHarvests = append(rs.harvesterHarvests, &arena.Order{
+				Type:   arena.OrderForage,
+				Player: playerID,
+				Coords: pos,
+			})
+			continue
+		}
+
+		// Otherwise waiting on 1-flower seed for next regrow tick: NEVER move!
+		// Opportunistically steal an adjacent carrying enemy in Phase C, or stun an enemy
+		// threatening an adjacent active friendly unit (or free 2P harassment while camped).
+		bestStealDir := arena.Direction("")
+		bestStealVal := -1.0
+		var bestStealPos arena.Coords
+		for _, dir := range arena.AllDirections {
+			n := pos.Neighbour(dir)
+			eb, ok := enemyBeeMap[n]
+			if !ok || !eb.hasFlower {
+				continue
+			}
+			val := 120.0
+			if isAdjacentToCoords(n, enemyHives) {
+				val += 40.0
+			}
+			if val > bestStealVal {
+				bestStealVal = val
+				bestStealDir = dir
+				bestStealPos = n
+			}
+		}
+		if bestStealDir != "" {
+			rs.phaseCSteals = append(rs.phaseCSteals, scoredOrder{
+				order: &arena.Order{
+					Type:      arena.OrderAttack,
+					Player:    playerID,
+					Coords:    pos,
+					Direction: bestStealDir,
+				},
+				score: bestStealVal,
+			})
+			phaseCTargetCount[bestStealPos]++
+			continue
+		}
+
+		// Protect neighboring carrying/actively-harvesting friendly units in Phase B, or
+		// zero-cost stun an adjacent enemy when camped with nothing else to do in 2P.
+		bestStunDir := arena.Direction("")
+		bestStunScore := -1.0
+		var bestStunTarget arena.Coords
+		for _, dir := range arena.AllDirections {
+			n := pos.Neighbour(dir)
+			eb, ok := enemyBeeMap[n]
+			if !ok || eb.hasFlower || phaseBTargetCount[n] >= 1 {
+				continue
+			}
+			sc := -1.0
+			if enemyThreatensFriendlyHarvesterOrCarrier(n, ownBees, activeHarvThisTurn, b.activeCollectors) {
+				sc = 95.0
+			} else if nh := state.Hexes[n]; nh != nil && nh.Terrain == arena.TerrainField && nh.Resources > 0 {
+				sc = 55.0
+			} else if pol.is2P {
+				sc = 25.0
+			}
+			if sc > bestStunScore {
+				bestStunScore = sc
+				bestStunDir = dir
+				bestStunTarget = n
+			}
+		}
+		if bestStunDir != "" {
+			so := scoredOrder{
+				order: &arena.Order{
+					Type:      arena.OrderAttack,
+					Player:    playerID,
+					Coords:    pos,
+					Direction: bestStunDir,
+				},
+				score: bestStunScore,
+			}
+			// Keep urgent protective stuns (active harvesters/carriers/fields) in Phase B, and
+			// defer low-priority idle pokes to the tail so they NEVER delay Phase C steals!
+			if bestStunScore >= 50.0 {
+				rs.phaseBStuns = append(rs.phaseBStuns, so)
+			} else {
+				rs.idleHarassStuns = append(rs.idleHarassStuns, so)
+			}
+			phaseBTargetCount[bestStunTarget]++
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// 2. Score-Based Passive Race Projection (Our Hive Harvesters vs Enemies).
+	// -------------------------------------------------------------------------
+	rs.ourProjected, rs.bestEnemyProjected, rs.winningPassiveRace = b.evaluatePassiveRace(
+		state, playerID, ownBees, ownHives, enemyBees, enemyHives, hiveAdjFields, remoteAliveFields,
+	)
+
+	// Helper: collect unassigned mobile empty bees.
+	unassignedEmpty := func() []beeInfo {
+		var out []beeInfo
+		for _, bee := range ownBees {
+			if bee.hasFlower {
+				continue
+			}
+			if rs.roleByBee[bee.pos] != roleNone {
+				continue
+			}
+			out = append(out, bee)
+		}
+		return out
+	}
+
+	// Recruit closest available mobile empty bees onto open alive hive-adjacent FIELD hexes.
+	recruitedHarv := len(b.lockedHarvesters)
+	for _, f := range hiveAdjFields {
+		if occupied[f] {
+			continue
+		}
+		kh := b.mem.known[f]
+		// Respect minMobileBees early if field only has 1 flower; always fill if >= 2 flowers.
+		if kh.resources < 2 && recruitedHarv+minMobileBees >= len(ownBees) {
+			continue
+		}
+		avail := unassignedEmpty()
+		if len(avail) == 0 {
+			break
+		}
+		bestIdx := -1
+		bestDist := infDist
+		for i, bee := range avail {
+			d := bee.pos.Distance(f)
+			if d > 10 && !rs.isDryMap {
+				continue
+			}
+			if bestIdx < 0 || d < bestDist || (d == bestDist && compareCoords(bee.pos, avail[bestIdx].pos) < 0) {
+				bestIdx = i
+				bestDist = d
+			}
+		}
+		if bestIdx >= 0 {
+			chosen := avail[bestIdx]
+			rs.roleByBee[chosen.pos] = roleHiveHarvesterRecruit
+			rs.goalByBee[chosen.pos] = f
+			recruitedHarv++
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// 3. Remote Patch Collectors (Hold vs. Tactical Relay Harvesting).
+	// -------------------------------------------------------------------------
+	if state.NumPlayers > 1 {
+		// Lock any unassigned empty bee currently standing on an alive remote patch when map is dry!
+		// CRITICAL: When we are BEHIND in the passive race (!rs.winningPassiveRace), NEVER lock so many
+		// Collectors that we have fewer than 2 spare bees left to act as couriers! (Each active Collector
+		// patch needs 2+ couriers to relay flowers; if total spare bees < 3, let mobile bees forage freely.)
+		if rs.isDryMap {
+			for _, bee := range unassignedEmpty() {
+				if b.lockedCollectors[bee.pos] {
+					continue
+				}
+				h := state.Hexes[bee.pos]
+				if h == nil || h.Terrain != arena.TerrainField || h.Resources == 0 {
+					continue
+				}
+				if hiveAdjFieldSet[bee.pos] {
+					continue
+				}
+				// Fields directly adjacent to enemy hives are handled as Enemy Blockers (which also hold!).
+				if isAdjacentToCoords(bee.pos, enemyHives) {
+					continue
+				}
+				if !rs.winningPassiveRace {
+					// Count remaining unassigned bees AFTER locking this bee as a Collector.
+					remAfterLock := len(unassignedEmpty()) - 1
+					neededCouriers := max(2, (len(b.lockedCollectors)+1)*2)
+					if remAfterLock < neededCouriers {
+						continue
+					}
+				}
+				b.lockedCollectors[bee.pos] = true
+			}
+		}
+
+		// Mark all locked Collectors as stationary (never move from their patch while alive!).
+		var lockedColList []arena.Coords
+		for pos := range b.lockedCollectors {
+			if _, ok := ownBeeMap[pos]; !ok {
+				delete(b.lockedCollectors, pos)
+				continue
+			}
+			rs.roleByBee[pos] = roleCollector
+			rs.lockedStationary[pos] = true
+			lockedColList = append(lockedColList, pos)
+		}
+		slices.SortFunc(lockedColList, compareCoords)
+
+		// Decide Hold vs. Tactical Harvest for locked Collectors.
+		if rs.winningPassiveRace || len(lockedColList) == 0 {
+			clear(b.activeCollectors)
+			// Even while holding, if a locked Collector is already carrying a flower from a prior
+			// relay turn, let any adjacent empty friendly bee relieve it in Phase C!
+			for _, cPos := range lockedColList {
+				if !ownBeeMap[cPos].hasFlower {
+					continue
+				}
+				var plan relayPlan
+				plan.collectorPos = cPos
+				for _, n := range cPos.Neighbours() {
+					if nb, ok := ownBeeMap[n]; ok && !nb.hasFlower && rs.roleByBee[n] == roleNone {
+						rs.roleByBee[n] = roleCourier
+						rs.lockedStationary[n] = true
+						plan.couriers = append(plan.couriers, n)
+						if len(plan.couriers) >= 2 {
+							break
+						}
+					}
+				}
+				if len(plan.couriers) > 0 {
+					rs.relayPlans = append(rs.relayPlans, plan)
+				}
+			}
+		} else {
+			// Count mobile spare bees available for courier/escort relay support.
+			availForRelay := unassignedEmpty()
+			// Reserve 1-2 bees for enemy blockers / bodyguards if we have plenty; always allow at least 1 active patch when >= 2 spare bees!
+			maxActive := 0
+			if len(availForRelay) >= 2 {
+				maxActive = min(3, len(availForRelay)/2)
+				if len(availForRelay) >= 10 {
+					maxActive = min(4, len(availForRelay)/3)
+				}
+			}
+
+			type colCand struct {
+				pos   arena.Coords
+				score float64
+			}
+			var cands []colCand
+			for _, cPos := range lockedColList {
+				cBee := ownBeeMap[cPos]
+				h := state.Hexes[cPos]
+				res := b.mem.known[cPos].resources
+				if h != nil {
+					res = h.Resources
+				}
+				depDist := lookupDist(distToDeposit, cPos)
+				if depDist >= infDist {
+					continue
+				}
+				fTicks := fieldRemainingRegrowthTicks(state, 0, depDist)
+				canHarv := cBee.hasFlower || (res >= 2 && canCompleteHarvestCycle(state, 0, depDist)) ||
+					(fTicks == 0 && res >= 1 && canCompleteHarvestCycle(state, 0, depDist))
+				if !canHarv {
+					continue
+				}
+
+				adjReady := 0
+				for _, n := range cPos.Neighbours() {
+					if nb, ok := ownBeeMap[n]; ok && !nb.hasFlower && rs.roleByBee[n] == roleNone {
+						adjReady++
+					}
+				}
+				sc := 100.0/float64(depDist+2) + float64(min(res, 8))*6.0 + float64(adjReady)*10.0
+				if cBee.hasFlower {
+					sc += 35.0
+				}
+				if b.activeCollectors[cPos] {
+					sc += 15.0
+				}
+				if enemyBeeNear(cPos, enemyBees, 2) {
+					sc -= 8.0
+				}
+				cands = append(cands, colCand{pos: cPos, score: sc})
+			}
+
+			slices.SortFunc(cands, func(a, b colCand) int {
+				if c := cmp.Compare(b.score, a.score); c != 0 {
+					return c
+				}
+				return compareCoords(a.pos, b.pos)
+			})
+
+			nextActive := make(map[arena.Coords]bool, maxActive)
+			for i := 0; i < len(cands) && i < maxActive; i++ {
+				nextActive[cands[i].pos] = true
+			}
+			b.activeCollectors = nextActive
+
+			// Execute tactical support for each active Collector patch:
+			//  1. Position 2+ support/courier bees adjacent to the active Collector.
+			//  2. Phase B: Stun enemy bees adjacent to the active Collector BEFORE pickup.
+			//  3. Phase C1: Collector harvests (FORAGE) if empty & >= 2 ready couriers.
+			//  4. Phase C2: Ready adjacent couriers execute ATTACK toward Collector to relay flower!
+			for i := 0; i < len(cands) && i < maxActive; i++ {
+				cPos := cands[i].pos
+				cBee := ownBeeMap[cPos]
+				depDist := lookupDist(distToDeposit, cPos)
+
+				// Find enemy bees adjacent to this Collector.
+				var adjEnemies []arena.Coords
+				for _, n := range cPos.Neighbours() {
+					if _, isEnemy := enemyBeeMap[n]; isEnemy {
+						adjEnemies = append(adjEnemies, n)
+					}
+				}
+
+				// Find all unassigned empty own bees currently adjacent to cPos (potential couriers/escorts).
+				var adjFriendly []arena.Coords
+				for _, n := range cPos.Neighbours() {
+					if nb, ok := ownBeeMap[n]; ok && !nb.hasFlower && rs.roleByBee[n] == roleNone {
+						adjFriendly = append(adjFriendly, n)
+					}
+				}
+				slices.SortFunc(adjFriendly, compareCoords)
+
+				// Assign Phase B escorts to stun enemies adjacent to this Collector!
+				// Prefer non-adjacent-to-cPos bees that are adjacent to adjEnemies first, so
+				// adjFriendly stays free as couriers!
+				var plan relayPlan
+				plan.collectorPos = cPos
+				usedForEscort := make(map[arena.Coords]bool)
+
+				for _, ePos := range adjEnemies {
+					if phaseBTargetCount[ePos] >= 1 {
+						continue
+					}
+					// First look for an unassigned empty bee adjacent to ePos that is NOT one of cPos's couriers.
+					escortFound := false
+					for _, bee := range ownBees {
+						if bee.hasFlower || rs.roleByBee[bee.pos] != roleNone || usedForEscort[bee.pos] {
+							continue
+						}
+						if bee.pos.Distance(ePos) != 1 || bee.pos.Distance(cPos) == 1 {
+							continue
+						}
+						dir := directionBetween(bee.pos, ePos)
+						if dir == "" {
+							continue
+						}
+						rs.roleByBee[bee.pos] = roleCourier
+						rs.lockedStationary[bee.pos] = true
+						usedForEscort[bee.pos] = true
+						so := scoredOrder{
+							order: &arena.Order{
+								Type:      arena.OrderAttack,
+								Player:    playerID,
+								Coords:    bee.pos,
+								Direction: dir,
+							},
+							score: 140.0,
+						}
+						rs.phaseBStuns = append(rs.phaseBStuns, so)
+						plan.escortStuns = append(plan.escortStuns, so)
+						phaseBTargetCount[ePos]++
+						escortFound = true
+						break
+					}
+					// Fallback: if we have >= 3 adjacent friendly bees around cPos, use one as Phase B escort!
+					if !escortFound && len(adjFriendly) >= 3 {
+						for _, fPos := range adjFriendly {
+							if usedForEscort[fPos] || fPos.Distance(ePos) != 1 {
+								continue
+							}
+							dir := directionBetween(fPos, ePos)
+							if dir == "" {
+								continue
+							}
+							rs.roleByBee[fPos] = roleCourier
+							rs.lockedStationary[fPos] = true
+							usedForEscort[fPos] = true
+							so := scoredOrder{
+								order: &arena.Order{
+									Type:      arena.OrderAttack,
+									Player:    playerID,
+									Coords:    fPos,
+									Direction: dir,
+								},
+								score: 135.0,
+							}
+							rs.phaseBStuns = append(rs.phaseBStuns, so)
+							plan.escortStuns = append(plan.escortStuns, so)
+							phaseBTargetCount[ePos]++
+							break
+						}
+					}
+				}
+
+				// Remaining adjacent empty bees act as couriers.
+				var readyCouriers []arena.Coords
+				for _, fPos := range adjFriendly {
+					if !usedForEscort[fPos] && rs.roleByBee[fPos] == roleNone {
+						readyCouriers = append(readyCouriers, fPos)
+					}
+				}
+
+				// Determine whether to harvest & relay this turn!
+				// Require >= 2 couriers adjacent (or >= 1 in final endgame crunch with no adjacent enemy).
+				minCouriersToFire := 2
+				if len(adjEnemies) == 0 && remTurns <= uint(depDist+6) {
+					minCouriersToFire = 1
+				}
+				if cBee.hasFlower && len(readyCouriers) >= 1 {
+					// Collector already carries a flower -> couriers take it immediately in Phase C!
+					useN := min(3, len(readyCouriers))
+					for k := 0; k < useN; k++ {
+						cp := readyCouriers[k]
+						rs.roleByBee[cp] = roleCourier
+						rs.lockedStationary[cp] = true
+						plan.couriers = append(plan.couriers, cp)
+					}
+					rs.relayPlans = append(rs.relayPlans, plan)
+				} else if !cBee.hasFlower && len(readyCouriers) >= minCouriersToFire {
+					h := state.Hexes[cPos]
+					res := uint(0)
+					if h != nil && h.Terrain == arena.TerrainField {
+						res = h.Resources
+					}
+					fTicks := fieldRemainingRegrowthTicks(state, 0, depDist)
+					if res > 0 && (res >= 2 || fTicks == 0) && canCompleteHarvestCycle(state, 0, depDist) {
+						plan.harvestNow = true
+						useN := min(3, len(readyCouriers))
+						for k := 0; k < useN; k++ {
+							cp := readyCouriers[k]
+							rs.roleByBee[cp] = roleCourier
+							rs.lockedStationary[cp] = true
+							plan.couriers = append(plan.couriers, cp)
+						}
+						rs.relayPlans = append(rs.relayPlans, plan)
+					}
+				} else if len(readyCouriers) > 0 {
+					// Keep existing ready courier(s) staged adjacent while 2nd courier arrives!
+					for _, cp := range readyCouriers {
+						rs.roleByBee[cp] = roleCourier
+						rs.lockedStationary[cp] = true
+					}
+				}
+
+				// Dispatch additional courier bees if fewer than wantCouriers are adjacent.
+				wantCouriers := 2
+				if len(adjEnemies) > 0 {
+					wantCouriers = 3
+				}
+				needCouriers := wantCouriers - len(readyCouriers)
+				if needCouriers > 0 {
+					var openAdj []arena.Coords
+					for _, n := range cPos.Neighbours() {
+						if !b.mem.isWalkable(n) || staticBlocked[n] || occupied[n] {
+							continue
+						}
+						openAdj = append(openAdj, n)
+					}
+					slices.SortFunc(openAdj, func(a, b arena.Coords) int {
+						if c := cmp.Compare(lookupDist(distToDeposit, a), lookupDist(distToDeposit, b)); c != 0 {
+							return c
+						}
+						return compareCoords(a, b)
+					})
+					usedSlot := make(map[arena.Coords]bool)
+					for needCouriers > 0 && len(openAdj) > 0 {
+						avail := unassignedEmpty()
+						if len(avail) == 0 {
+							break
+						}
+						bestBeeIdx := -1
+						var bestSlot arena.Coords
+						bestD := infDist
+						for _, slot := range openAdj {
+							if usedSlot[slot] {
+								continue
+							}
+							for bi, bee := range avail {
+								d := bee.pos.Distance(slot)
+								if bestBeeIdx < 0 || d < bestD || (d == bestD && compareCoords(bee.pos, avail[bestBeeIdx].pos) < 0) {
+									bestBeeIdx = bi
+									bestSlot = slot
+									bestD = d
+								}
+							}
+						}
+						if bestBeeIdx < 0 {
+							break
+						}
+						chosen := avail[bestBeeIdx]
+						rs.roleByBee[chosen.pos] = roleCourier
+						rs.goalByBee[chosen.pos] = bestSlot
+						usedSlot[bestSlot] = true
+						needCouriers--
+					}
+				}
+			}
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// 4. Enemy Hive Denial Squad (Blockers standing on/next to enemy hive patches).
+	// -------------------------------------------------------------------------
+	// Do NOT pull early-game boom bees on a cross-map march during T0..T120 while rich fields
+	// are still wide open; engage once our economy is established OR the map dries up.
+	allowEnemyBlockers := state.NumPlayers > 1 && len(enemyHives) > 0 &&
+		(rs.isDryMap ||
+			(pol.is2P && len(ownBees) >= 11 && state.Turn >= 110) ||
+			(pol.isFFA && len(ownBees) >= 14 && state.Turn >= 150) ||
+			(richRemoteFields <= 4 && len(ownBees) >= 7 && state.Turn >= 110))
+	if allowEnemyBlockers {
+		type blockerSlot struct {
+			pos      arena.Coords
+			tier     int // 1=alive FIELD adj to enemy hive, 2=empty adj to enemy hive & enemy field, 3=other adj to enemy hive
+			priority float64
+		}
+		seenSlot := make(map[arena.Coords]bool)
+		var slots []blockerSlot
+		for _, eh := range enemyHives {
+			for _, n := range eh.Neighbours() {
+				if seenSlot[n] || !b.mem.isWalkable(n) || staticBlocked[n] || hiveAdjFieldSet[n] {
+					continue
+				}
+				seenSlot[n] = true
+				// Skip if occupied by an enemy bee (cannot step onto it).
+				if _, hasEnemy := enemyBeeMap[n]; hasEnemy {
+					continue
+				}
+				// Skip if occupied by an already-assigned own bee of another role.
+				if _, hasOwn := ownBeeMap[n]; hasOwn && rs.roleByBee[n] != roleNone {
+					continue
+				}
+				kh := b.mem.known[n]
+				if kh.terrain == arena.TerrainField && kh.resources > 0 {
+					slots = append(slots, blockerSlot{
+						pos:      n,
+						tier:     1,
+						priority: 100.0 + float64(kh.resources)*4.0,
+					})
+					continue
+				}
+				// Tier 2: adjacent to an enemy hive AND adjacent to an alive field next to that enemy hive
+				// (blocks enemy hive harvesters & enables opportunistic steals). Never waste bees blocking
+				// dead enemy hives that have zero alive adjacent flower patches!
+				adjEnemyField := false
+				for _, fn := range n.Neighbours() {
+					if fkh, ok := b.mem.known[fn]; ok && fkh.terrain == arena.TerrainField && fkh.resources > 0 && fn.Distance(eh) == 1 {
+						adjEnemyField = true
+						break
+					}
+				}
+				if adjEnemyField {
+					slots = append(slots, blockerSlot{pos: n, tier: 2, priority: 55.0})
+				}
+			}
+		}
+
+		slices.SortFunc(slots, func(a, b blockerSlot) int {
+			if c := cmp.Compare(a.tier, b.tier); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.priority, a.priority); c != 0 {
+				return c
+			}
+			return compareCoords(a.pos, b.pos)
+		})
+
+		maxBlockers := min(2, max(1, (len(ownBees)-8)/4))
+		if rs.isDryMap {
+			if pol.is2P {
+				maxBlockers = min(4, max(1, len(ownBees)/5))
+			} else {
+				maxBlockers = min(2, max(1, len(ownBees)/7))
+			}
+		} else if pol.isFFA {
+			maxBlockers = min(2, maxBlockers)
+		}
+		// When we are BEHIND on a dry map and still need courier relays, cap blockers so we
+		// never starve our 2+ couriers needed to score remote patches!
+		if rs.isDryMap && !rs.winningPassiveRace && len(b.lockedCollectors) > 0 {
+			maxBlockers = min(maxBlockers, max(1, len(unassignedEmpty())-2))
+		}
+
+		assignedBlockers := 0
+		usedBlockerSlot := make(map[arena.Coords]bool)
+
+		// First lock any unassigned empty bee ALREADY standing on a blocker slot!
+		for _, sl := range slots {
+			if assignedBlockers >= maxBlockers {
+				break
+			}
+			if bee, hasOwn := ownBeeMap[sl.pos]; hasOwn && !bee.hasFlower && rs.roleByBee[sl.pos] == roleNone {
+				rs.roleByBee[sl.pos] = roleEnemyBlocker
+				rs.lockedStationary[sl.pos] = true
+				usedBlockerSlot[sl.pos] = true
+				assignedBlockers++
+
+				// While holding the enemy blocker tile, opportunistically steal adjacent carrying
+				// enemies in Phase C (never moving off the tile!).
+				for _, dir := range arena.AllDirections {
+					nb := sl.pos.Neighbour(dir)
+					if eb, ok := enemyBeeMap[nb]; ok && eb.hasFlower && phaseCTargetCount[nb] < 2 {
+						rs.phaseCSteals = append(rs.phaseCSteals, scoredOrder{
+							order: &arena.Order{
+								Type:      arena.OrderAttack,
+								Player:    playerID,
+								Coords:    sl.pos,
+								Direction: dir,
+							},
+							score: 150.0,
+						})
+						phaseCTargetCount[nb]++
+						break
+					}
+				}
+			}
+		}
+
+		// Dispatch mobile empty bees to open Tier 1 / Tier 2 blocker slots!
+		for _, sl := range slots {
+			if assignedBlockers >= maxBlockers {
+				break
+			}
+			if usedBlockerSlot[sl.pos] || occupied[sl.pos] {
+				continue
+			}
+			// Before dry-map, only dispatch mobile blockers to Tier 1 (actual alive enemy-hive fields!)
+			// so we don't pull early harvesters away to stand on empty tiles.
+			if !rs.isDryMap && sl.tier > 1 {
+				continue
+			}
+			avail := unassignedEmpty()
+			if len(avail) == 0 {
+				break
+			}
+			bestIdx := -1
+			bestDist := infDist
+			for i, bee := range avail {
+				// Don't pull a bee standing on a rich harvestable field early.
+				if !rs.isDryMap {
+					if h := state.Hexes[bee.pos]; h != nil && h.Terrain == arena.TerrainField && h.Resources >= 2 {
+						continue
+					}
+				}
+				d := bee.pos.Distance(sl.pos)
+				if bestIdx < 0 || d < bestDist || (d == bestDist && compareCoords(bee.pos, avail[bestIdx].pos) < 0) {
+					bestIdx = i
+					bestDist = d
+				}
+			}
+			if bestIdx >= 0 {
+				chosen := avail[bestIdx]
+				rs.roleByBee[chosen.pos] = roleEnemyBlocker
+				rs.goalByBee[chosen.pos] = sl.pos
+				usedBlockerSlot[sl.pos] = true
+				assignedBlockers++
+			}
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// 5. Bodyguard Ring around our Stationary Hive Harvesters (extra bees!).
+	// -------------------------------------------------------------------------
+	if state.NumPlayers > 1 && len(b.lockedHarvesters) > 0 && (rs.isDryMap || len(unassignedEmpty()) >= 4) {
+		type guardSlot struct {
+			pos   arena.Coords
+			score float64
+		}
+		seenGuard := make(map[arena.Coords]bool)
+		var gSlots []guardSlot
+
+		for hPos := range b.lockedHarvesters {
+			for _, n := range hPos.Neighbours() {
+				if seenGuard[n] || !b.mem.isWalkable(n) || staticBlocked[n] || hiveAdjFieldSet[n] {
+					continue
+				}
+				seenGuard[n] = true
+				if _, isEnemy := enemyBeeMap[n]; isEnemy {
+					continue
+				}
+				if _, isOwn := ownBeeMap[n]; isOwn && rs.roleByBee[n] != roleNone {
+					continue
+				}
+				// Never block a hex that is an alive remote field when we still need collectors.
+				if kh, ok := b.mem.known[n]; ok && kh.terrain == arena.TerrainField && kh.resources > 0 {
+					continue
+				}
+
+				coveredHarv := 0
+				for _, hn := range n.Neighbours() {
+					if b.lockedHarvesters[hn] {
+						coveredHarv++
+					}
+				}
+				if coveredHarv == 0 {
+					continue
+				}
+				sc := float64(coveredHarv) * 25.0
+				if enemyBeeNear(n, enemyBees, 3) {
+					sc += 35.0
+				}
+				if len(enemyHives) > 0 {
+					sc -= 1.2 * float64(nearestDistance(n, enemyHives))
+				}
+				gSlots = append(gSlots, guardSlot{pos: n, score: sc})
+			}
+		}
+
+		slices.SortFunc(gSlots, func(a, b guardSlot) int {
+			if c := cmp.Compare(b.score, a.score); c != 0 {
+				return c
+			}
+			return compareCoords(a.pos, b.pos)
+		})
+
+		// Allocate bodyguards ONLY from spare bees beyond core roles (and leave room for remote
+		// collectors on dry maps if we have unoccupied remote patches).
+		openRemoteCount := 0
+		for _, rf := range remoteAliveFields {
+			if !occupied[rf] && !isAdjacentToCoords(rf, enemyHives) {
+				openRemoteCount++
+			}
+		}
+		spareForGuards := len(unassignedEmpty())
+		enemiesNearHarv := false
+		for hPos := range b.lockedHarvesters {
+			if enemyBeeNear(hPos, enemyBees, 2) {
+				enemiesNearHarv = true
+				break
+			}
+		}
+		if rs.isDryMap {
+			// Occupy all open remote patches first, then put extra bees into the Bodyguard Ring
+			// (always allow up to 2 urgent bodyguards if an enemy is literally threatening a Harvester).
+			extra := max(0, spareForGuards-openRemoteCount)
+			if enemiesNearHarv && extra < 2 {
+				extra = min(2, spareForGuards)
+			}
+			spareForGuards = extra
+		} else {
+			// Early/mid game: protect besieged Hive Harvesters with a real Bodyguard Ring once
+			// enemies swarm them after early boom; keep early game focused on expansion.
+			if !enemiesNearHarv {
+				spareForGuards = 0
+			} else if state.Turn >= 180 {
+				spareForGuards = min(6, max(2, spareForGuards-4))
+			} else {
+				spareForGuards = min(2, max(0, spareForGuards-4))
+			}
+		}
+
+		assignedGuards := 0
+		usedGuard := make(map[arena.Coords]bool)
+
+		// Lock any spare empty bee already standing on a Bodyguard Ring slot.
+		for _, gs := range gSlots {
+			if assignedGuards >= spareForGuards {
+				break
+			}
+			if bee, hasOwn := ownBeeMap[gs.pos]; hasOwn && !bee.hasFlower && rs.roleByBee[gs.pos] == roleNone {
+				rs.roleByBee[gs.pos] = roleBodyguard
+				rs.lockedStationary[gs.pos] = true
+				usedGuard[gs.pos] = true
+				assignedGuards++
+
+				// Bodyguard actions: Phase B stun enemy threatening an active harvester/carrier/collector
+				// (or standing on a field), else Phase C steal carrier!
+				stunned := false
+				for _, dir := range arena.AllDirections {
+					nb := gs.pos.Neighbour(dir)
+					eb, ok := enemyBeeMap[nb]
+					if !ok || eb.hasFlower || phaseBTargetCount[nb] >= 1 {
+						continue
+					}
+					if enemyThreatensFriendlyHarvesterOrCarrier(nb, ownBees, activeHarvThisTurn, b.activeCollectors) {
+						rs.phaseBStuns = append(rs.phaseBStuns, scoredOrder{
+							order: &arena.Order{
+								Type:      arena.OrderAttack,
+								Player:    playerID,
+								Coords:    gs.pos,
+								Direction: dir,
+							},
+							score: 125.0,
+						})
+						phaseBTargetCount[nb]++
+						stunned = true
+						break
+					}
+				}
+				if !stunned {
+					for _, dir := range arena.AllDirections {
+						nb := gs.pos.Neighbour(dir)
+						if eb, ok := enemyBeeMap[nb]; ok && eb.hasFlower && phaseCTargetCount[nb] < 2 {
+							rs.phaseCSteals = append(rs.phaseCSteals, scoredOrder{
+								order: &arena.Order{
+									Type:      arena.OrderAttack,
+									Player:    playerID,
+									Coords:    gs.pos,
+									Direction: dir,
+								},
+								score: 145.0,
+							})
+							phaseCTargetCount[nb]++
+							break
+						}
+					}
+				}
+			}
+		}
+
+		// Dispatch remaining spare bees to top open Bodyguard Ring slots.
+		for _, gs := range gSlots {
+			if assignedGuards >= spareForGuards {
+				break
+			}
+			if usedGuard[gs.pos] || occupied[gs.pos] {
+				continue
+			}
+			avail := unassignedEmpty()
+			if len(avail) == 0 {
+				break
+			}
+			bestIdx := -1
+			bestDist := infDist
+			for i, bee := range avail {
+				d := bee.pos.Distance(gs.pos)
+				if bestIdx < 0 || d < bestDist || (d == bestDist && compareCoords(bee.pos, avail[bestIdx].pos) < 0) {
+					bestIdx = i
+					bestDist = d
+				}
+			}
+			if bestIdx >= 0 {
+				chosen := avail[bestIdx]
+				rs.roleByBee[chosen.pos] = roleBodyguard
+				rs.goalByBee[chosen.pos] = gs.pos
+				usedGuard[gs.pos] = true
+				assignedGuards++
+			}
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// 6. Send Remaining Unassigned Dry-Map Bees to Occupy Remote Patches (Collectors).
+	// -------------------------------------------------------------------------
+	if rs.isDryMap {
+		usedRemote := make(map[arena.Coords]bool)
+		for pos := range b.lockedCollectors {
+			usedRemote[pos] = true
+		}
+		var openRemotes []arena.Coords
+		for _, rf := range remoteAliveFields {
+			if usedRemote[rf] || occupied[rf] || isAdjacentToCoords(rf, enemyHives) {
+				continue
+			}
+			openRemotes = append(openRemotes, rf)
+		}
+		// Prefer remote patches closer to our hives (easier to relay if needed, better territory control).
+		slices.SortFunc(openRemotes, func(a, b arena.Coords) int {
+			da, db := lookupDist(distToDeposit, a), lookupDist(distToDeposit, b)
+			if c := cmp.Compare(da, db); c != 0 {
+				return c
+			}
+			return compareCoords(a, b)
+		})
+
+		for _, rf := range openRemotes {
+			avail := unassignedEmpty()
+			if len(avail) == 0 {
+				break
+			}
+			// When BEHIND in the passive race, keep >= 2 spare bees per active Collector
+			// so couriers always exist to relay flowers back to our hives!
+			if !rs.winningPassiveRace {
+				remAfter := len(avail) - 1
+				neededCouriers := max(2, (len(b.lockedCollectors)+1)*2)
+				if remAfter < neededCouriers {
+					break
+				}
+			}
+			bestIdx := -1
+			bestDist := infDist
+			for i, bee := range avail {
+				d := bee.pos.Distance(rf)
+				if bestIdx < 0 || d < bestDist || (d == bestDist && compareCoords(bee.pos, avail[bestIdx].pos) < 0) {
+					bestIdx = i
+					bestDist = d
+				}
+			}
+			if bestIdx >= 0 {
+				chosen := avail[bestIdx]
+				rs.roleByBee[chosen.pos] = roleCollector
+				rs.goalByBee[chosen.pos] = rf
+				usedRemote[rf] = true
+			}
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// 7. Endgame Harassment (Spare bees with NO higher-priority harvesting,
+	//    guarding, collecting, or blocking task steal, delay, and body-block).
+	// -------------------------------------------------------------------------
+	if state.NumPlayers > 1 && (rs.isDryMap || (rs.isEndgame && richRemoteFields == 0 && len(frontiers) == 0)) {
+		avail := unassignedEmpty()
+		if len(avail) > 0 {
+			// Build list of harassment targets: carrying enemies first, then enemy bees heading to
+			// enemy hives, then open enemy hive deposit hexes.
+			var enemyCarriers []arena.Coords
+			var enemyEmpty []arena.Coords
+			for _, eb := range enemyBees {
+				if eb.hasFlower {
+					enemyCarriers = append(enemyCarriers, eb.pos)
+				} else {
+					enemyEmpty = append(enemyEmpty, eb.pos)
+				}
+			}
+			slices.SortFunc(enemyCarriers, compareCoords)
+			slices.SortFunc(enemyEmpty, compareCoords)
+
+			carrierHunters := make(map[arena.Coords]int)
+			for _, bee := range avail {
+				// Never pull a bee standing on a field it can profitably harvest right now!
+				if h := state.Hexes[bee.pos]; h != nil && h.Terrain == arena.TerrainField && h.Resources > 0 {
+					depDist := lookupDist(distToDeposit, bee.pos)
+					fTicks := fieldRemainingRegrowthTicks(state, 0, depDist)
+					if canCompleteHarvestCycle(state, 0, depDist) &&
+						harvestableAmount(state, b.mem, bee.pos, h.Resources, depDist, fTicks, ownHives, enemyBees, enemyHives) > 0 {
+						continue
+					}
+				}
+				// First check immediate adjacent steal (Phase C) or enemy carrier/harvester disruption!
+				bestStealDir := arena.Direction("")
+				bestStealScore := -math.MaxFloat64
+				var bestStealTgt arena.Coords
+				for _, dir := range arena.AllDirections {
+					nb := bee.pos.Neighbour(dir)
+					if eb, ok := enemyBeeMap[nb]; ok && eb.hasFlower && phaseCTargetCount[nb] < 3 {
+						sc := 160.0 - float64(phaseCTargetCount[nb])*35.0
+						if isAdjacentToCoords(nb, enemyHives) {
+							sc += 45.0
+						}
+						if sc > bestStealScore {
+							bestStealScore = sc
+							bestStealDir = dir
+							bestStealTgt = nb
+						}
+					}
+				}
+				if bestStealDir != "" {
+					rs.roleByBee[bee.pos] = roleHarasser
+					rs.lockedStationary[bee.pos] = true
+					rs.phaseCSteals = append(rs.phaseCSteals, scoredOrder{
+						order: &arena.Order{
+							Type:      arena.OrderAttack,
+							Player:    playerID,
+							Coords:    bee.pos,
+							Direction: bestStealDir,
+						},
+						score: bestStealScore,
+					})
+					phaseCTargetCount[bestStealTgt]++
+					continue
+				}
+
+				// Hunt visible enemy carriers (body-block & intercept on path to enemy hive!).
+				if len(enemyCarriers) > 0 {
+					bestD := infDist
+					var bestGoal arena.Coords
+					var bestEC arena.Coords
+					found := false
+					for _, ec := range enemyCarriers {
+						if carrierHunters[ec] >= 3 {
+							continue
+						}
+						ig := pickInterceptGoal(state, ec, enemyHives, b.mem, staticBlocked, distToDeposit, enemyBees)
+						d := bee.pos.Distance(ig)
+						if !found || d < bestD || (d == bestD && compareCoords(ec, bestEC) < 0) {
+							found = true
+							bestD = d
+							bestGoal = ig
+							bestEC = ec
+						}
+					}
+					if found {
+						rs.roleByBee[bee.pos] = roleHarasser
+						rs.goalByBee[bee.pos] = bestGoal
+						carrierHunters[bestEC]++
+						continue
+					}
+				}
+
+				// Otherwise, move to delay/body-block enemy bees near enemy hives or active lanes!
+				if len(enemyEmpty) > 0 {
+					bestD := infDist
+					var bestGoal arena.Coords
+					found := false
+					for _, ee := range enemyEmpty {
+						// Prefer blocking the hive-facing side of active enemy bees.
+						goal := pickInterceptGoal(state, ee, enemyHives, b.mem, staticBlocked, distToDeposit, enemyBees)
+						d := bee.pos.Distance(goal)
+						if !found || d < bestD || (d == bestD && compareCoords(goal, bestGoal) < 0) {
+							found = true
+							bestD = d
+							bestGoal = goal
+						}
+					}
+					if found && bestD > 0 {
+						rs.roleByBee[bee.pos] = roleHarasser
+						rs.goalByBee[bee.pos] = bestGoal
+						continue
+					}
+				}
+
+				// If no enemy bees are in FOV, patrol toward nearest enemy hive to intercept final deliveries!
+				if len(enemyHives) > 0 {
+					bestD := infDist
+					var bestEH arena.Coords
+					for _, eh := range enemyHives {
+						if d := bee.pos.Distance(eh); d < bestD {
+							bestD = d
+							bestEH = eh
+						}
+					}
+					for _, n := range bestEH.Neighbours() {
+						if b.mem.isWalkable(n) && !staticBlocked[n] && !occupied[n] {
+							rs.roleByBee[bee.pos] = roleHarasser
+							rs.goalByBee[bee.pos] = n
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	_ = stunChance
+	return rs
+}
+
+// evaluatePassiveRace projects final scores comparing:
+//   (Our current score + projected flowers from our stationary Hive Harvesters)
+// vs.
+//   (Best enemy estimated score + projected flowers from enemies around their hives).
+func (b *Bot) evaluatePassiveRace(
+	state *arena.GameState,
+	playerID int,
+	ownBees []beeInfo,
+	ownHives []arena.Coords,
+	enemyBees []enemyBeeInfo,
+	enemyHives []arena.Coords,
+	hiveAdjFields []arena.Coords,
+	remoteAliveFields []arena.Coords,
+) (ourProjected, bestEnemyProjected float64, winning bool) {
+	if state == nil || state.NumPlayers <= 1 {
+		return float64(state.PlayerFlowers(playerID)), 0, false
+	}
+
+	ticksLeft := float64(fieldRemainingRegrowthTicks(state, 0, 0))
+	enemyPos := make(map[arena.Coords]bool, len(enemyBees))
+	for _, eb := range enemyBees {
+		enemyPos[eb.pos] = true
+	}
+	ownPos := make(map[arena.Coords]bool, len(ownBees))
+	for _, ob := range ownBees {
+		ownPos[ob.pos] = true
+	}
+
+	// Our projected passive flowers from hive-adjacent fields (not blocked by enemies).
+	ourFuture := 0.0
+	for _, f := range hiveAdjFields {
+		if enemyPos[f] {
+			continue
+		}
+		kh := b.mem.known[f]
+		if kh.resources == 0 {
+			continue
+		}
+		// Credit full future yield if we already occupy it or have bees to occupy it.
+		ourFuture += float64(kh.resources) + ticksLeft
+	}
+	for _, ob := range ownBees {
+		if ob.hasFlower {
+			ourFuture += 1.0
+		}
+	}
+	ourProjected = float64(state.PlayerFlowers(playerID)) + ourFuture
+
+	// Enemy projected passive flowers per opponent.
+	estScores := b.mem.estimateEnemyScores(state, playerID, ownHives)
+	enemyFutureByOwner := make(map[int]float64, state.NumPlayers)
+	unownedFuture := 0.0
+	seenEnemyField := make(map[arena.Coords]bool)
+
+	for _, eh := range enemyHives {
+		owner := b.mem.enemyHiveOwner[eh]
+		for _, n := range eh.Neighbours() {
+			if seenEnemyField[n] {
+				continue
+			}
+			kh, ok := b.mem.known[n]
+			if !ok || kh.terrain != arena.TerrainField || kh.resources == 0 {
+				continue
+			}
+			seenEnemyField[n] = true
+			// If our own blocker bee stands on this enemy hive field, enemy gets 0 from it!
+			if ownPos[n] {
+				continue
+			}
+			yield := float64(kh.resources) + ticksLeft
+			if owner >= 0 && owner != playerID {
+				enemyFutureByOwner[owner] += yield
+			} else {
+				unownedFuture += yield
+			}
+		}
+	}
+
+	// Account for UNOCCUPIED remote alive patches: any remote patch NOT locked by our Collectors
+	// can still be harvested by opponents! Never passively HOLD while opponents farm open remote fields.
+	unoccupiedRemoteYield := 0.0
+	for _, rf := range remoteAliveFields {
+		if ownPos[rf] || seenEnemyField[rf] {
+			continue
+		}
+		kh := b.mem.known[rf]
+		if kh.resources == 0 {
+			continue
+		}
+		unoccupiedRemoteYield += float64(kh.resources) + ticksLeft
+	}
+	remoteSharePerOpp := unoccupiedRemoteYield * 0.90
+	if state.NumPlayers == 3 {
+		remoteSharePerOpp = unoccupiedRemoteYield * 0.65
+	} else if state.NumPlayers >= 4 {
+		remoteSharePerOpp = unoccupiedRemoteYield * 0.45
+	}
+
+	bestEnemyProjected = 0.0
+	for p := range state.NumPlayers {
+		if p == playerID {
+			continue
+		}
+		fut := enemyFutureByOwner[p]
+		if fut == 0 && unownedFuture > 0 {
+			fut = unownedFuture
+		}
+		proj := estScores[p] + fut + remoteSharePerOpp
+		if proj > bestEnemyProjected {
+			bestEnemyProjected = proj
+		}
+	}
+
+	// Require a comfortable safety cushion (+10 flowers) before passively holding remote patches.
+	const safetyMargin = 10.0
+	winning = ourProjected > bestEnemyProjected+safetyMargin
+	return ourProjected, bestEnemyProjected, winning
+}
+
+// enemyThreatensFriendlyHarvesterOrCarrier reports whether an empty enemy bee at enemyPos
+// is directly adjacent to one of our flower-carrying bees, locked Hive Harvesters, or locked Collectors.
+func enemyThreatensFriendlyHarvesterOrCarrier(
+	enemyPos arena.Coords,
+	ownBees []beeInfo,
+	lockedHarvesters map[arena.Coords]bool,
+	lockedCollectors map[arena.Coords]bool,
+) bool {
+	for _, ob := range ownBees {
+		if ob.pos.Distance(enemyPos) != 1 {
+			continue
+		}
+		if ob.hasFlower || lockedHarvesters[ob.pos] || lockedCollectors[ob.pos] {
+			return true
+		}
+	}
+	return false
+}

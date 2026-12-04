@@ -1120,6 +1120,65 @@ func TestClientRunReconnectsWebSocketOnMidGameEOF(t *testing.T) {
 	})
 }
 
+type mapNameRecorderStrategy struct {
+	mu      sync.Mutex
+	mapName string
+}
+
+func (s *mapNameRecorderStrategy) SetMapName(name string) {
+	s.mu.Lock()
+	s.mapName = name
+	s.mu.Unlock()
+}
+
+func (s *mapNameRecorderStrategy) Decide(_ context.Context, _ *arena.GameState, _ int) []*arena.Order {
+	return nil
+}
+
+func TestClientFetchesMapNameFromStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/join":
+			_, _ = io.WriteString(w, `{"id":0,"token":"tok"}`)
+		case "/status":
+			_, _ = io.WriteString(w, `{"gitRevision":"abc","games":[{"id":"other","map":"random:111"},{"id":"g-map","map":"random:4826612787145169124"}]}`)
+		case "/game":
+			_ = json.NewEncoder(w).Encode(arena.GameState{
+				NumPlayers:      2,
+				Turn:            0,
+				Rules:           arena.Rules{MaxTurns: 1000},
+				PlayerResources: []uint{0, 0},
+				Hexes:           map[arena.Coords]*arena.Hex{},
+				GameOver:        true,
+			})
+		case "/ws":
+			conn, rw, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", mockAccept(r.Header.Get("Sec-WebSocket-Key")))
+			_ = rw.Flush()
+			writeServerWSFrame(conn, true, opClose, nil)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	strat := &mapNameRecorderStrategy{}
+	c := New(srv.URL, "g-map", "tester", srv.Client())
+	if err := c.Run(context.Background(), strat, budget.NewTracker(budget.DefaultConfig()), log.New(io.Discard, "", 0)); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	strat.mu.Lock()
+	got := strat.mapName
+	strat.mu.Unlock()
+	if got != "random:4826612787145169124" {
+		t.Fatalf("expected mapName random:4826612787145169124 from /status, got %q", got)
+	}
+}
+
 func readMaskedClientFrame(r io.Reader) (byte, []byte, error) {
 	var hdr [2]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {

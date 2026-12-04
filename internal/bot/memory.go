@@ -2,6 +2,7 @@ package bot
 
 import (
 	"cmp"
+	"context"
 	"slices"
 
 	"NPC/internal/arena"
@@ -12,53 +13,142 @@ type knownHex struct {
 	resources         uint // effective estimate (observed + conservative out-of-FOV regrowth)
 	observedResources uint // exact flower count when last directly seen in FOV
 	lastSeenTurn      uint
+	directlySeen      bool // true once directly observed in FOV; false if seed/symmetry-inferred
 }
 
-// mapMemory maintains persistent knowledge of discovered hexes, conservative simulated
-// out-of-FOV flower regrowth, permanent enemy hive locations, recent enemy bee activity,
-// and proven off-map coordinates across turns.
+type prevEnemyCarry struct {
+	player   int
+	nearHive bool
+}
+
+// mapMemory maintains persistent knowledge of discovered hexes, verified seed/symmetry-reconstructed
+// full-map terrain, conservative simulated out-of-FOV flower regrowth, permanent enemy hive locations
+// with ownership, opponent score estimates, recent enemy bee activity, and proven off-map coordinates.
 type mapMemory struct {
 	known             map[arena.Coords]knownHex
 	outOfBounds       map[arena.Coords]bool
 	enemyHives        map[arena.Coords]bool
+	enemyHiveOwner    map[arena.Coords]int // -1 when inferred from seed/symmetry before sighting
 	enemyActivity     map[arena.Coords]uint
 	observedEnemyBees map[int]int
-	lastTurn          uint
-	initialized       bool
+	observedEnemyWall map[arena.Coords]int
+	enemyDepositsEst  map[int]int
+	enemyPeakHives    map[int]int
+	prevEnemyCarriers map[arena.Coords]prevEnemyCarry
+
+	// Early-round seed reconstruction & symmetry state.
+	pendingMapName string
+	seedAttempted  bool
+	seedVerified   bool
+	seedMap        *generatedMap
+	sym            symmetryModel
+	startHive      arena.Coords
+	hasStartHive   bool
+	startBees      []arena.Coords
+	capturedStart  bool
+
+	lastTurn    uint
+	initialized bool
 }
 
 func newMapMemory() *mapMemory {
 	return &mapMemory{
-		known:             make(map[arena.Coords]knownHex, 256),
-		outOfBounds:       make(map[arena.Coords]bool, 64),
-		enemyHives:        make(map[arena.Coords]bool, 8),
-		enemyActivity:     make(map[arena.Coords]uint, 16),
+		known:             make(map[arena.Coords]knownHex, 512),
+		outOfBounds:       make(map[arena.Coords]bool, 128),
+		enemyHives:        make(map[arena.Coords]bool, 16),
+		enemyHiveOwner:    make(map[arena.Coords]int, 16),
+		enemyActivity:     make(map[arena.Coords]uint, 32),
 		observedEnemyBees: make(map[int]int, 6),
+		observedEnemyWall: make(map[arena.Coords]int, 32),
+		enemyDepositsEst:  make(map[int]int, 6),
+		enemyPeakHives:    make(map[int]int, 6),
+		prevEnemyCarriers: make(map[arena.Coords]prevEnemyCarry, 16),
 	}
 }
 
-// Update merges the current visible PlayerView into persistent memory and applies
-// conservative out-of-FOV regrowth projection for any regrow intervals elapsed.
+func (m *mapMemory) reset() {
+	clear(m.known)
+	clear(m.outOfBounds)
+	clear(m.enemyHives)
+	clear(m.enemyHiveOwner)
+	clear(m.enemyActivity)
+	clear(m.observedEnemyBees)
+	clear(m.observedEnemyWall)
+	clear(m.enemyDepositsEst)
+	clear(m.enemyPeakHives)
+	clear(m.prevEnemyCarriers)
+	m.seedAttempted = false
+	m.seedVerified = false
+	m.seedMap = nil
+	m.sym = symmetryModel{}
+	m.hasStartHive = false
+	m.startBees = nil
+	m.capturedStart = false
+	m.initialized = false
+}
+
+// SetMapName records the map string (e.g., "random:4826612787145169124") for verified
+// early-round seed-based full map reconstruction.
+func (m *mapMemory) SetMapName(mapName string) {
+	if m == nil {
+		return
+	}
+	m.pendingMapName = mapName
+	m.seedAttempted = false
+	m.seedVerified = false
+	m.seedMap = nil
+}
+
+// Update merges the current visible PlayerView into persistent memory, performs amortized
+// early-round seed/symmetry full-map reconstruction (strictly verified against FOV), updates
+// opponent score estimates, and applies conservative out-of-FOV regrowth projection.
 func (m *mapMemory) Update(state *arena.GameState, playerID int) {
+	m.UpdateWithContext(context.Background(), state, playerID)
+}
+
+func (m *mapMemory) UpdateWithContext(ctx context.Context, state *arena.GameState, playerID int) {
 	if state == nil {
 		return
 	}
 
 	// Reset memory if a new match starts on a reused Bot instance.
 	if m.initialized && state.Turn < m.lastTurn {
-		clear(m.known)
-		clear(m.outOfBounds)
-		clear(m.enemyHives)
-		clear(m.enemyActivity)
-		clear(m.observedEnemyBees)
-		m.initialized = false
+		m.reset()
 	}
 
 	var ownEntities []arena.Coords
 	seenEnemyBeesThisTurn := make(map[int]int, 6)
+	seenEnemyHivesByOwner := make(map[int]int, 6)
+	curEnemyCarriers := make(map[arena.Coords]prevEnemyCarry, 16)
+	symContradiction := false
+
+	// Capture starting hive & bees on Turn 0 (or earliest observed turn) for symmetry verification.
+	if !m.capturedStart && state.Turn <= 1 {
+		for pos, h := range state.Hexes {
+			if h == nil || h.Entity == nil || h.Entity.Player != playerID {
+				continue
+			}
+			switch h.Entity.Type {
+			case arena.EntityHive:
+				m.startHive = pos
+				m.hasStartHive = true
+			case arena.EntityBee:
+				m.startBees = append(m.startBees, pos)
+			}
+		}
+		if m.hasStartHive {
+			slices.SortFunc(m.startBees, compareCoords)
+			m.capturedStart = true
+		}
+	}
+
 	for pos, h := range state.Hexes {
 		if h == nil {
 			continue
+		}
+		// Check if a direct FOV sighting contradicts a previously symmetry-inferred terrain.
+		if prev, exists := m.known[pos]; exists && !prev.directlySeen && prev.terrain != h.Terrain {
+			symContradiction = true
 		}
 		delete(m.outOfBounds, pos)
 		m.known[pos] = knownHex{
@@ -66,21 +156,91 @@ func (m *mapMemory) Update(state *arena.GameState, playerID int) {
 			resources:         h.Resources,
 			observedResources: h.Resources,
 			lastSeenTurn:      state.Turn,
+			directlySeen:      true,
 		}
 		if h.Entity != nil {
 			if h.Entity.Player == playerID {
 				ownEntities = append(ownEntities, pos)
 			} else if h.Entity.Type == arena.EntityHive {
 				m.enemyHives[pos] = true
+				m.enemyHiveOwner[pos] = h.Entity.Player
 			} else if h.Entity.Type == arena.EntityBee {
 				m.enemyActivity[pos] = state.Turn
 				seenEnemyBeesThisTurn[h.Entity.Player]++
+				if h.Entity.HasFlower {
+					nearHive := false
+					for _, n := range pos.Neighbours() {
+						if nh := state.Hexes[n]; nh != nil && nh.Entity != nil &&
+							nh.Entity.Type == arena.EntityHive && nh.Entity.Player == h.Entity.Player {
+							nearHive = true
+							break
+						}
+					}
+					curEnemyCarriers[pos] = prevEnemyCarry{player: h.Entity.Player, nearHive: nearHive}
+				}
+			} else if h.Entity.Type == arena.EntityWall {
+				m.observedEnemyWall[pos] = h.Entity.Player
 			}
 		}
 	}
+
+	// Track enemy deposits: if an enemy bee carrying a flower adjacent to its hive last turn
+	// is observed empty at the same hex this turn, credit an observed deposit.
+	if m.initialized && state.Turn == m.lastTurn+1 {
+		for pos, prev := range m.prevEnemyCarriers {
+			if !prev.nearHive {
+				continue
+			}
+			h := state.Hexes[pos]
+			if h != nil && h.Entity != nil && h.Entity.Type == arena.EntityBee &&
+				h.Entity.Player == prev.player && !h.Entity.HasFlower {
+				m.enemyDepositsEst[prev.player]++
+			}
+		}
+	}
+	m.prevEnemyCarriers = curEnemyCarriers
+
 	for oppID, cnt := range seenEnemyBeesThisTurn {
 		if cnt > m.observedEnemyBees[oppID] {
 			m.observedEnemyBees[oppID] = cnt
+		}
+	}
+	for _, owner := range m.enemyHiveOwner {
+		if owner >= 0 {
+			seenEnemyHivesByOwner[owner]++
+		}
+	}
+	for oppID, cnt := range seenEnemyHivesByOwner {
+		if cnt > m.enemyPeakHives[oppID] {
+			m.enemyPeakHives[oppID] = cnt
+		}
+	}
+
+	if symContradiction && m.sym.locked {
+		m.disableSymmetryProjection()
+	}
+
+	// Any coordinate within FieldOfView of one of our own entities that is absent from
+	// state.Hexes is guaranteed to be outside the map boundary.
+	fov := state.Rules.FieldOfView
+	if fov > 0 && len(ownEntities) > 0 {
+		for _, pos := range ownEntities {
+			markOutOfBoundsAround(pos, fov, state.Hexes, m.outOfBounds)
+		}
+	}
+
+	// Layer 1: Early-round verified seed-based full-map reconstruction (Turns 0..2).
+	if !m.seedAttempted && m.pendingMapName != "" && state.Turn <= 2 && (ctx == nil || ctx.Err() == nil) {
+		m.tryApplySeedMap(ctx, state, playerID)
+	}
+
+	// Layer 2: Exact geometric symmetry inference & projection (fallback when seed unavailable).
+	if !m.seedVerified && !m.sym.disabled && state.NumPlayers > 1 && (ctx == nil || ctx.Err() == nil) {
+		if !m.sym.locked && state.Turn <= 12 {
+			m.tryLockSymmetry(state)
+		}
+		if m.sym.locked {
+			m.projectSymmetry(state)
 		}
 	}
 
@@ -99,7 +259,7 @@ func (m *mapMemory) Update(state *arena.GameState, playerID int) {
 				capFlowers = 8
 			}
 			for pos, kh := range m.known {
-				if kh.lastSeenTurn == state.Turn {
+				if kh.lastSeenTurn == state.Turn || !kh.directlySeen {
 					continue
 				}
 				if kh.terrain != arena.TerrainField || kh.observedResources == 0 || kh.observedResources >= capFlowers {
@@ -114,17 +274,421 @@ func (m *mapMemory) Update(state *arena.GameState, playerID int) {
 		}
 	}
 
-	// Any coordinate within FieldOfView of one of our own entities that is absent from
-	// state.Hexes is guaranteed to be outside the map boundary.
-	fov := state.Rules.FieldOfView
-	if fov > 0 && len(ownEntities) > 0 {
-		for _, pos := range ownEntities {
-			markOutOfBoundsAround(pos, fov, state.Hexes, m.outOfBounds)
+	m.lastTurn = state.Turn
+	m.initialized = true
+}
+
+func (m *mapMemory) tryApplySeedMap(ctx context.Context, state *arena.GameState, playerID int) {
+	seed, ok := parseRandomMapSeed(m.pendingMapName)
+	if !ok {
+		m.seedAttempted = true
+		return
+	}
+	gm, generated := generateOfficialMap(ctx, state.NumPlayers, seed)
+	if !generated {
+		// If canceled by context on Turn 0, retry on Turn 1; otherwise mark attempted.
+		if ctx == nil || ctx.Err() == nil {
+			m.seedAttempted = true
+		}
+		return
+	}
+	m.seedAttempted = true
+	ownSlot, verified := verifyGeneratedMap(gm, state, playerID)
+	if !verified {
+		return
+	}
+
+	m.seedVerified = true
+	m.seedMap = gm
+	initFlowers := state.Rules.FieldFlowers
+	if initFlowers == 0 {
+		initFlowers = 8
+	}
+
+	// Populate every unobserved hex of the full verified map!
+	for pos, terr := range gm.terrain {
+		if prev, exists := m.known[pos]; exists && prev.directlySeen {
+			continue
+		}
+		res := uint(0)
+		if terr == arena.TerrainField {
+			res = initFlowers
+		}
+		m.known[pos] = knownHex{
+			terrain:           terr,
+			resources:         res,
+			observedResources: res,
+			lastSeenTurn:      0,
+			directlySeen:      false,
 		}
 	}
 
-	m.lastTurn = state.Turn
-	m.initialized = true
+	// Mark the outer boundary ring outside gm.terrain as out-of-bounds so frontierHexes()
+	// immediately recognizes there are zero unknown tiles left on the map.
+	for pos := range gm.terrain {
+		for _, n := range pos.Neighbours() {
+			if _, inMap := gm.terrain[n]; !inMap {
+				m.outOfBounds[n] = true
+			}
+		}
+	}
+
+	// Record all enemy starting hive positions immediately on Turn 0!
+	for slot, hc := range gm.hiveCoords {
+		if slot == ownSlot {
+			continue
+		}
+		m.enemyHives[hc] = true
+		if _, hasOwner := m.enemyHiveOwner[hc]; !hasOwner {
+			m.enemyHiveOwner[hc] = -1
+		}
+	}
+}
+
+func (m *mapMemory) disableSymmetryProjection() {
+	m.sym.disabled = true
+	m.sym.locked = false
+	for pos, kh := range m.known {
+		if !kh.directlySeen {
+			delete(m.known, pos)
+		}
+	}
+	for pos, owner := range m.enemyHiveOwner {
+		if owner < 0 {
+			delete(m.enemyHiveOwner, pos)
+			delete(m.enemyHives, pos)
+		}
+	}
+}
+
+func (m *mapMemory) tryLockSymmetry(state *arena.GameState) {
+	baseR := officialBaseRadius(state.NumPlayers)
+	if baseR < 5 || !m.hasStartHive {
+		return
+	}
+	// Require enough directly observed hexes and OOB boundary hexes so tiny unit-test maps
+	// never falsely trigger full-disc symmetry projection.
+	directCount := 0
+	for _, kh := range m.known {
+		if kh.directlySeen {
+			directCount++
+		}
+	}
+	if directCount < 28 || len(m.outOfBounds) < 6 {
+		return
+	}
+
+	type symCandidate struct {
+		radius        int
+		parityShift   bool
+		fourPlayerSim bool
+	}
+
+	var matched []symCandidate
+	fourModes := []bool{false}
+	if state.NumPlayers == 4 {
+		fourModes = []bool{false, true}
+	}
+
+	for r := baseR; r <= baseR+2; r++ {
+		parityOpts := []bool{true}
+		if r%2 == 1 {
+			parityOpts = []bool{true, false}
+		}
+		for _, pShift := range parityOpts {
+			// Starting hive must sit in the valid outer band [r-4, r-1].
+			hc, ok := coordsToCube(m.startHive, r, pShift)
+			if !ok {
+				continue
+			}
+			hd := hc.norm()
+			if hd < max(2, r-4) || hd > r-1 {
+				continue
+			}
+
+			// Verify all directly observed hexes lie inside disc(r) and all OOB hexes lie outside disc(r).
+			validBounds := true
+			for pos, kh := range m.known {
+				if !kh.directlySeen {
+					continue
+				}
+				cb, ok := coordsToCube(pos, r, pShift)
+				if !ok || cb.norm() > r {
+					validBounds = false
+					break
+				}
+			}
+			if !validBounds {
+				continue
+			}
+			for pos := range m.outOfBounds {
+				cb, ok := coordsToCube(pos, r, pShift)
+				if ok && cb.norm() <= r {
+					validBounds = false
+					break
+				}
+			}
+			if !validBounds {
+				continue
+			}
+
+			// If we captured all 3 starting bees on Turn 0, verify they face the center (dist <= hive dist).
+			if len(m.startBees) == 3 {
+				validBees := true
+				for _, bp := range m.startBees {
+					bc, ok := coordsToCube(bp, r, pShift)
+					if !ok || bc.norm() > hd {
+						validBees = false
+						break
+					}
+				}
+				if !validBees {
+					continue
+				}
+			}
+
+			for _, fpSim := range fourModes {
+				syms := mapSymmetries(state.NumPlayers, fpSim)
+				// Verify every directly seen pair of symmetric hexes agrees on terrain.
+				consistent := true
+				for pos, kh := range m.known {
+					if !kh.directlySeen {
+						continue
+					}
+					cb, _ := coordsToCube(pos, r, pShift)
+					for _, s := range syms[1:] {
+						img := cubeToCoords(s(cb), r, pShift)
+						if other, seen := m.known[img]; seen && other.directlySeen && other.terrain != kh.terrain {
+							consistent = false
+							break
+						}
+					}
+					if !consistent {
+						break
+					}
+				}
+				if consistent {
+					matched = append(matched, symCandidate{radius: r, parityShift: pShift, fourPlayerSim: fpSim})
+				}
+			}
+		}
+	}
+
+	// Lock only when radius+parity is uniquely determined!
+	if len(matched) == 0 {
+		return
+	}
+	first := matched[0]
+	for _, c := range matched[1:] {
+		if c.radius != first.radius || c.parityShift != first.parityShift {
+			return
+		}
+		// For 4P, if both mirror conventions still match before seeing cross-quadrant terrain, wait.
+		if c.fourPlayerSim != first.fourPlayerSim {
+			return
+		}
+	}
+
+	m.sym = symmetryModel{
+		locked:        true,
+		radius:        first.radius,
+		parityShift:   first.parityShift,
+		fourPlayerSim: first.fourPlayerSim,
+		numPlayers:    state.NumPlayers,
+		syms:          mapSymmetries(state.NumPlayers, first.fourPlayerSim),
+	}
+
+	// Mark exact outer disc boundary ring as out-of-bounds.
+	r := first.radius
+	for x := -r; x <= r; x++ {
+		for y := max(-r, -x-r); y <= min(r, -x+r); y++ {
+			cb := mapCube{x: x, y: y, z: -x - y}
+			if cb.norm() != r {
+				continue
+			}
+			pos := cubeToCoords(cb, r, first.parityShift)
+			for _, n := range pos.Neighbours() {
+				nc, ok := coordsToCube(n, r, first.parityShift)
+				if !ok || nc.norm() > r {
+					m.outOfBounds[n] = true
+				}
+			}
+		}
+	}
+
+	// Immediately project enemy starting hive locations from our own starting hive!
+	hc, ok := coordsToCube(m.startHive, first.radius, first.parityShift)
+	if ok {
+		for _, s := range m.sym.syms[1:] {
+			eh := cubeToCoords(s(hc), first.radius, first.parityShift)
+			if eh != m.startHive {
+				m.enemyHives[eh] = true
+				if _, hasOwner := m.enemyHiveOwner[eh]; !hasOwner {
+					m.enemyHiveOwner[eh] = -1
+				}
+			}
+		}
+	}
+}
+
+func (m *mapMemory) projectSymmetry(state *arena.GameState) {
+	if !m.sym.locked || len(m.sym.syms) <= 1 {
+		return
+	}
+	initFlowers := state.Rules.FieldFlowers
+	if initFlowers == 0 {
+		initFlowers = 8
+	}
+	type projItem struct {
+		pos arena.Coords
+		kh  knownHex
+	}
+	var toAdd []projItem
+	for pos, kh := range m.known {
+		if !kh.directlySeen {
+			continue
+		}
+		cb, ok := coordsToCube(pos, m.sym.radius, m.sym.parityShift)
+		if !ok || cb.norm() > m.sym.radius {
+			continue
+		}
+		for _, s := range m.sym.syms[1:] {
+			img := cubeToCoords(s(cb), m.sym.radius, m.sym.parityShift)
+			if existing, exists := m.known[img]; exists {
+				if existing.directlySeen && existing.terrain != kh.terrain {
+					m.disableSymmetryProjection()
+					return
+				}
+				continue
+			}
+			res := uint(0)
+			if kh.terrain == arena.TerrainField {
+				// Conservative initial resource estimate until directly observed.
+				res = initFlowers
+				if state.Turn >= 120 {
+					res = min(initFlowers, max(uint(1), kh.observedResources))
+				}
+			}
+			toAdd = append(toAdd, projItem{
+				pos: img,
+				kh: knownHex{
+					terrain:           kh.terrain,
+					resources:         res,
+					observedResources: res,
+					lastSeenTurn:      0,
+					directlySeen:      false,
+				},
+			})
+		}
+	}
+	for _, it := range toAdd {
+		if _, exists := m.known[it.pos]; !exists {
+			m.known[it.pos] = it.kh
+		}
+	}
+}
+
+// estimateEnemyScores returns a conservative estimate of each enemy player's current banked
+// flowers (combining observed deposits, observed infrastructure spending, and passive hive-field
+// output since mid-game). Used by the Remote Patch Collector Hold-vs-Harvest evaluator.
+func (m *mapMemory) estimateEnemyScores(
+	state *arena.GameState,
+	playerID int,
+	ownHives []arena.Coords,
+) map[int]float64 {
+	out := make(map[int]float64, max(1, state.NumPlayers-1))
+	if state == nil || state.NumPlayers <= 1 {
+		return out
+	}
+
+	// Count alive fields adjacent to each known enemy player's hives.
+	hiveAdjByPlayer := make(map[int]int, state.NumPlayers)
+	unownedAdj := 0
+	seenField := make(map[arena.Coords]bool)
+	for eh := range m.enemyHives {
+		owner := m.enemyHiveOwner[eh]
+		for _, n := range eh.Neighbours() {
+			if seenField[n] {
+				continue
+			}
+			kh, ok := m.known[n]
+			if !ok || kh.terrain != arena.TerrainField || kh.resources == 0 {
+				continue
+			}
+			seenField[n] = true
+			if owner >= 0 && owner != playerID {
+				hiveAdjByPlayer[owner]++
+			} else {
+				unownedAdj++
+			}
+		}
+	}
+
+	ownAdj := 0
+	seenOwn := make(map[arena.Coords]bool)
+	for _, hv := range ownHives {
+		for _, n := range hv.Neighbours() {
+			if seenOwn[n] {
+				continue
+			}
+			if kh, ok := m.known[n]; ok && kh.terrain == arena.TerrainField && kh.resources > 0 {
+				seenOwn[n] = true
+				ownAdj++
+			}
+		}
+	}
+
+	wallCountByPlayer := make(map[int]int)
+	for _, owner := range m.observedEnemyWall {
+		wallCountByPlayer[owner]++
+	}
+
+	interval := float64(state.Rules.RegrowInterval)
+	if interval <= 0 {
+		interval = 40.0
+	}
+	ourScore := float64(state.PlayerFlowers(playerID))
+	regrowCyclesElapsed := float64(state.Turn) / interval
+
+	for p := range state.NumPlayers {
+		if p == playerID {
+			continue
+		}
+		adjF := hiveAdjByPlayer[p]
+		if adjF == 0 && unownedAdj > 0 {
+			adjF = unownedAdj / max(1, state.NumPlayers-1)
+		}
+		extraHives := max(0, m.enemyPeakHives[p]-1)
+		extraBees := max(0, m.observedEnemyBees[p]-3)
+		spent := float64(extraHives)*float64(state.Rules.HiveCost) +
+			float64(extraBees)*float64(state.Rules.BeeCost) +
+			float64(wallCountByPlayer[p])*float64(state.Rules.WallCost)
+
+		// Direct observation lower bound: observed deposits minus estimated non-base spend, floored >= 0.
+		obsNet := max(0.0, float64(m.enemyDepositsEst[p])-spent*0.25)
+
+		// Infrastructure-scaled estimate: enemies with more hive-adjacent fields and bees earn
+		// proportionally more per regrowth cycle. Never assume an active opponent with unseen
+		// remote-field income is far below our score unless we visibly dominate total bees.
+		scale := 1.0
+		if ownAdj > 0 && adjF > 0 {
+			scale = float64(adjF) / float64(ownAdj)
+			if scale < 0.85 {
+				scale = 0.85
+			} else if scale > 2.2 {
+				scale = 2.2
+			}
+		}
+		passiveAccum := float64(adjF) * max(0.0, regrowCyclesElapsed-3.5) * 0.85
+		baseline := ourScore * 0.90 * scale
+		if state.NumPlayers == 2 && m.observedEnemyBees[p] > 0 {
+			// If we have seen substantial enemy bee count, assume they have been harvesting actively.
+			baseline = max(baseline, ourScore*0.95)
+		}
+		est := max(obsNet, max(baseline, passiveAccum))
+		out[p] = est
+	}
+	return out
 }
 
 func enemyActivityWindow(interval uint) uint {
@@ -179,14 +743,10 @@ func (m *mapMemory) projectedFieldResources(
 	age := curTurn - kh.lastSeenTurn
 	var credited uint
 	if numPlayers > 1 {
-		// In multiplayer, only trust at most 1 regrowth tick while the observation is fresh
-		// (within one regrowth interval). Once stale, stop projecting unverified regrowth.
 		if age <= interval {
 			credited = min(rawTicks, 1)
 		}
 	} else {
-		// In single-player, cap unverified regrowth conservatively to +1 when stale so old
-		// estimates never inflate to FieldFlowers before being re-observed.
 		if age <= interval {
 			credited = rawTicks
 		} else {
@@ -210,7 +770,6 @@ func markOutOfBoundsAround(origin arena.Coords, fov int, visible map[arena.Coord
 			absDR = -absDR
 		}
 		maxDC := 2*fov - absDR
-		// Doubled-width hex invariant: (row + col) parity matches (origin.Row + origin.Col).
 		for dc := -maxDC; dc <= maxDC; dc++ {
 			if ((dr + dc) & 1) != 0 {
 				continue
@@ -266,7 +825,7 @@ func (m *mapMemory) knownFields() []arena.Coords {
 	return out
 }
 
-// fieldSurvivalStats returns (aliveFields, deadFields, survivalRatio) across all discovered
+// fieldSurvivalStats returns (aliveFields, deadFields, survivalRatio) across all directly observed
 // TerrainField hexes in persistent memory so the bot can empirically distinguish regrowth-preserving
 // lobbies from scorched-earth seed-killing lobbies.
 func (m *mapMemory) fieldSurvivalStats() (alive int, dead int, ratio float64) {
@@ -279,7 +838,7 @@ func (m *mapMemory) fieldSurvivalStats() (alive int, dead int, ratio float64) {
 		}
 		if kh.resources > 0 {
 			alive++
-		} else {
+		} else if kh.directlySeen {
 			dead++
 		}
 	}
@@ -291,9 +850,7 @@ func (m *mapMemory) fieldSurvivalStats() (alive int, dead int, ratio float64) {
 }
 
 // territoryFieldSurvivalStats returns (alive, dead, survivalRatio) restricted to own-side and
-// neutral discovered fields (excluding fields strictly closer to an enemy hive than to any own
-// hive). This prevents our own intentional enemy-seed denial from falsely triggering scorched-earth
-// survival penalties or self-sabotage on our own regrowth ranch.
+// neutral discovered fields (excluding fields strictly closer to an enemy hive than to any own hive).
 func (m *mapMemory) territoryFieldSurvivalStats(ownHives, enemyHives []arena.Coords) (alive int, dead int, ratio float64) {
 	if m == nil {
 		return 0, 0, 1.0
@@ -310,7 +867,7 @@ func (m *mapMemory) territoryFieldSurvivalStats(ownHives, enemyHives []arena.Coo
 		}
 		if kh.resources > 0 {
 			alive++
-		} else {
+		} else if kh.directlySeen {
 			dead++
 		}
 	}

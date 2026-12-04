@@ -642,14 +642,29 @@ func TestBotBuildHiveSafetyAndROI(t *testing.T) {
 		state.Hexes[arena.Coords{Row: 5, Col: 13}] = &arena.Hex{Terrain: arena.TerrainField, Resources: 8}
 
 		orders := New().Decide(context.Background(), state, 0)
-		found := false
+		// In v2.0.0, (4,8) has 4 directly adjacent fields ((3,7),(5,7),(3,9),(5,9)) and (4,20) has 3,
+		// whereas (4,18) has 0 adjacent fields; the bot must avoid dropping a 0-adj-field hive and
+		// instead move a builder toward the optimal multi-adjacent-field cluster center.
+		movedTowardCluster := false
 		for _, o := range orders {
-			if o.Type == arena.OrderBuildHive && o.Coords == (arena.Coords{Row: 4, Col: 18}) {
-				found = true
+			if o.Type == arena.OrderMove && o.Direction == arena.DirE {
+				movedTowardCluster = true
 			}
 		}
-		if !found {
-			t.Fatalf("expected early/mid-game BUILD_HIVE at (4,18) for rich remote cluster, got orders=%+v", orders)
+		if !movedTowardCluster {
+			t.Fatalf("expected builder to move toward high-adjacent-field cluster center rather than building a 0-adj-field hive, got orders=%+v", orders)
+		}
+		// Once a builder stands directly on the 4-adjacent-field site (4,8), it MUST emit BUILD_HIVE immediately!
+		state.Hexes[arena.Coords{Row: 4, Col: 8}].Entity = &arena.Entity{Type: arena.EntityBee, Player: 0}
+		orders2 := New().Decide(context.Background(), state, 0)
+		builtOptimal := false
+		for _, o := range orders2 {
+			if o.Type == arena.OrderBuildHive && o.Coords == (arena.Coords{Row: 4, Col: 8}) {
+				builtOptimal = true
+			}
+		}
+		if !builtOptimal {
+			t.Fatalf("expected immediate BUILD_HIVE once builder reaches 4-adj-field site (4,8), got orders=%+v", orders2)
 		}
 	})
 }
@@ -884,20 +899,22 @@ func TestBotRoundByRoundOrderPrioritization(t *testing.T) {
 		}
 	}
 
+	// v2.0.0 strict per-turn ordering:
+	//   threatenedDeposit (0) -> Phase A moves (urgentMove, uncontestedMove) -> safeDeposit -> SPAWN -> Phase C gather/steal.
 	if threatenedDepositIdx != 0 {
 		t.Fatalf("threatened carrying-bee deposit must be order[0], got idx=%d orders=%+v", threatenedDepositIdx, orders)
 	}
 	if urgentMoveIdx <= threatenedDepositIdx {
 		t.Fatalf("expected urgent move after threatened deposit, got urgentMoveIdx=%d orders=%+v", urgentMoveIdx, orders)
 	}
-	if safeDepositIdx <= urgentMoveIdx {
-		t.Fatalf("expected safe deposit after urgent move, got safeDepositIdx=%d urgentMoveIdx=%d orders=%+v", safeDepositIdx, urgentMoveIdx, orders)
+	if uncontestedMoveIdx <= urgentMoveIdx {
+		t.Fatalf("expected uncontested move in Phase A after urgent move, got uncontestedMoveIdx=%d urgentMoveIdx=%d orders=%+v", uncontestedMoveIdx, urgentMoveIdx, orders)
+	}
+	if safeDepositIdx <= uncontestedMoveIdx {
+		t.Fatalf("expected safe deposit after Phase A moves, got safeDepositIdx=%d uncontestedMoveIdx=%d orders=%+v", safeDepositIdx, uncontestedMoveIdx, orders)
 	}
 	if spawnIdx <= safeDepositIdx {
-		t.Fatalf("expected SPAWN after urgent moves and safe deposit, got spawnIdx=%d safeDepositIdx=%d orders=%+v", spawnIdx, safeDepositIdx, orders)
-	}
-	if uncontestedMoveIdx <= spawnIdx {
-		t.Fatalf("expected uncontested move after SPAWN, got uncontestedMoveIdx=%d spawnIdx=%d orders=%+v", uncontestedMoveIdx, spawnIdx, orders)
+		t.Fatalf("expected SPAWN after Phase A moves and safe deposit, got spawnIdx=%d safeDepositIdx=%d orders=%+v", spawnIdx, safeDepositIdx, orders)
 	}
 }
 

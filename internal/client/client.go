@@ -42,6 +42,20 @@ type FastStrategy interface {
 	DecideFast(state *arena.GameState, playerID int) []*arena.Order
 }
 
+// MapNameSetter is optionally implemented by strategies that can reconstruct random maps
+// from the server's reported map name (e.g. "random:<seed>") via GET /status.
+type MapNameSetter interface {
+	SetMapName(mapName string)
+}
+
+// statusResponse matches GET /status per GAME_SPEC.md.
+type statusResponse struct {
+	Games []struct {
+		ID  string `json:"id"`
+		Map string `json:"map"`
+	} `json:"games"`
+}
+
 // HTTPError represents a non-200 HTTP response from the arena server.
 type HTTPError struct {
 	Endpoint   string
@@ -259,6 +273,17 @@ func (c *Client) Run(ctx context.Context, strategy Strategy, tracker *budget.Tra
 		return fmt.Errorf("join game %q: %w", c.gameID, err)
 	}
 	logger.Printf("joined game=%s seat=%d name=%s", c.gameID, joined.ID, c.name)
+
+	// Best-effort, tightly bounded GET /status query to discover map name (e.g. "random:<seed>")
+	// before the first turn starts; silently ignored if unsupported or unavailable.
+	if setter, ok := strategy.(MapNameSetter); ok {
+		statusCtx, cancelStatus := context.WithTimeout(ctx, 250*time.Millisecond)
+		if mapName, found := c.fetchMapName(statusCtx); found {
+			setter.SetMapName(mapName)
+			logger.Printf("discovered map=%s via /status", mapName)
+		}
+		cancelStatus()
+	}
 
 	wsCtx, cancelWS := context.WithTimeout(ctx, 15*time.Second)
 	ws, err := c.ConnectWS(wsCtx)
@@ -532,6 +557,42 @@ func (c *Client) Run(ctx context.Context, strategy Strategy, tracker *budget.Tra
 				snap.Remaining.Round(time.Millisecond))
 		}
 	}
+}
+
+func (c *Client) fetchMapName(ctx context.Context) (string, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.httpBase+"/status", nil)
+	if err != nil {
+		return "", false
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", false
+	}
+	var st statusResponse
+	if err := json.Unmarshal(body, &st); err != nil || len(st.Games) == 0 {
+		return "", false
+	}
+	// Exact public game ID match, or reserved-seat prefix match ("<publicID>-<seatHash>").
+	for _, g := range st.Games {
+		if g.ID == c.gameID || (g.ID != "" && strings.HasPrefix(c.gameID, g.ID+"-")) {
+			if strings.TrimSpace(g.Map) != "" {
+				return strings.TrimSpace(g.Map), true
+			}
+		}
+	}
+	// On the ladder, each container pair runs a dedicated arena server with a single active game.
+	if len(st.Games) == 1 && strings.TrimSpace(st.Games[0].Map) != "" {
+		return strings.TrimSpace(st.Games[0].Map), true
+	}
+	return "", false
 }
 
 func (c *Client) probeGameOver(ctx context.Context, token string) bool {
