@@ -833,3 +833,92 @@ func countNewAdjacentFields(
 	}
 	return newAdjAlive, totalAdjAlive, totalAdjFlowers
 }
+
+// hiveAdjFieldStats breaks down the adjacent flower patches and enemy presence around a
+// candidate forward hive hex so scoreForwardHiveSite never builds a wasted hive next to
+// an enemy-occupied hive whose surrounding flowers are already controlled by enemy bees.
+type hiveAdjFieldStats struct {
+	newAdjAlive     int  // alive adj FIELDs not adjacent to any existing own hive
+	totalAdjAlive   int  // all alive adj FIELDs
+	totalAdjFlowers uint // total flowers on alive adj FIELDs
+	usableNewAdj    int  // newAdjAlive neither occupied by enemy bees nor dominated by an occupied enemy hive
+	enemyOccAdj     int  // newAdjAlive currently occupied by a visible enemy bee
+	enemyHiveAdj    int  // newAdjAlive also directly adjacent to a known enemy hive
+	enemyBeesD1     int  // visible enemy bees at dist == 1 from pos
+	enemyBeesD2     int  // visible enemy bees at dist <= 2 from pos
+	ownBeesD2       int  // visible own bees at dist <= 2 from pos (excluding pos itself)
+}
+
+func analyzeHiveAdjacentFields(
+	pos arena.Coords,
+	state *arena.GameState,
+	mem *mapMemory,
+	ownHives []arena.Coords,
+	enemyHives []arena.Coords,
+	ownBees []beeInfo,
+	enemyBees []enemyBeeInfo,
+) hiveAdjFieldStats {
+	var st hiveAdjFieldStats
+	enemyAt := make(map[arena.Coords]bool, len(enemyBees))
+	for _, eb := range enemyBees {
+		enemyAt[eb.pos] = true
+		d := pos.Distance(eb.pos)
+		if d == 1 {
+			st.enemyBeesD1++
+		}
+		if d <= 2 {
+			st.enemyBeesD2++
+		}
+	}
+	for _, ob := range ownBees {
+		if ob.pos != pos && pos.Distance(ob.pos) <= 2 {
+			st.ownBeesD2++
+		}
+	}
+	dEnHive := infDist
+	if len(enemyHives) > 0 {
+		dEnHive = nearestDistance(pos, enemyHives)
+	}
+
+	for _, n := range pos.Neighbours() {
+		var terr arena.Terrain
+		var res uint
+		if h := state.Hexes[n]; h != nil {
+			terr = h.Terrain
+			res = h.Resources
+		} else if kh, ok := mem.known[n]; ok {
+			terr = kh.terrain
+			res = kh.resources
+		} else {
+			continue
+		}
+		if terr != arena.TerrainField || res == 0 {
+			continue
+		}
+		st.totalAdjAlive++
+		st.totalAdjFlowers += res
+		if isAdjacentToCoords(n, ownHives) {
+			continue
+		}
+		st.newAdjAlive++
+		isEnemyOcc := enemyAt[n]
+		if isEnemyOcc {
+			st.enemyOccAdj++
+		}
+		isEnemyHiveField := len(enemyHives) > 0 && isAdjacentToCoords(n, enemyHives)
+		if isEnemyHiveField {
+			st.enemyHiveAdj++
+		}
+		// A field already occupied by an enemy bee is NOT a free zero-travel slot for our new hive;
+		// likewise a field adjacent to an enemy hive that has nearby enemy bees/presence (or where
+		// our candidate touches the enemy hive) is enemy-controlled rather than usable.
+		if isEnemyOcc {
+			continue
+		}
+		if isEnemyHiveField && (dEnHive <= 1 || st.enemyBeesD2 > 0 || enemyBeeNear(n, enemyBees, 2)) {
+			continue
+		}
+		st.usableNewAdj++
+	}
+	return st
+}

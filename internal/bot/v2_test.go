@@ -653,3 +653,358 @@ func TestV201DominantOpponentDeterministicAndThreePlayerBlockerSpread(t *testing
 		t.Fatalf("expected 3P enemy blockers to spread across BOTH opponents (1 and 2), got blockedOwners=%v", blockedOwners)
 	}
 }
+
+func TestV210RejectsPointlessHiveNextToEnemyOccupiedHive(t *testing.T) {
+	t.Run("DisqualifiesBuildHiveDirectlyAdjacentToEnemyOccupiedHiveAndFields", func(t *testing.T) {
+		// Reproduces the exact failure observed in live v2.0.1 replays (e.g. 29845.json T195, 29821.json T170):
+		// Own hive at (4,0), builder bee at (4,12) standing next to an enemy hive at (4,14) whose
+		// surrounding flower fields are ALREADY occupied by enemy bees! Even with 30 flowers and
+		// 6 own bees, BUILD_HIVE at (4,12) MUST be disqualified so resources are never wasted.
+		hexes := map[arena.Coords]*arena.Hex{
+			{Row: 4, Col: 0}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 0}},
+			{Row: 4, Col: 2}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 3, Col: 1}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 5, Col: 1}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 4}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 6}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 8}:  {Terrain: arena.TerrainEmpty},
+			{Row: 4, Col: 10}: {Terrain: arena.TerrainEmpty},
+			// Builder standing directly adjacent (dEnH=1) to enemy hive (4,14) with enemy-occupied fields:
+			{Row: 4, Col: 12}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 14}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 1}},
+			{Row: 3, Col: 13}: {Terrain: arena.TerrainField, Resources: 6, Entity: &arena.Entity{Type: arena.EntityBee, Player: 1}},
+			{Row: 5, Col: 13}: {Terrain: arena.TerrainField, Resources: 6, Entity: &arena.Entity{Type: arena.EntityBee, Player: 1}},
+			{Row: 3, Col: 11}: {Terrain: arena.TerrainField, Resources: 6, Entity: &arena.Entity{Type: arena.EntityBee, Player: 1}},
+			{Row: 5, Col: 11}: {Terrain: arena.TerrainField, Resources: 6},
+			{Row: 4, Col: 16}: {Terrain: arena.TerrainField, Resources: 6, Entity: &arena.Entity{Type: arena.EntityBee, Player: 1}},
+		}
+		state := &arena.GameState{
+			NumPlayers:      2,
+			Turn:            150,
+			Rules:           defaultTestRules(),
+			PlayerResources: []uint{30, 30},
+			Hexes:           hexes,
+		}
+		orders := New().Decide(context.Background(), state, 0)
+		for _, o := range orders {
+			if o.Type == arena.OrderBuildHive && o.Coords == (arena.Coords{Row: 4, Col: 12}) {
+				t.Fatalf("must NOT build pointless hive at (4,12) next to enemy-occupied hive (4,14), got %+v", o)
+			}
+		}
+	})
+
+	t.Run("DisqualifiesDist2HiveWhenSurroundingFieldsAreEnemyOccupied", func(t *testing.T) {
+		// Builder at (4,12) is dist 2 from enemy hive (4,16), with enemy bees occupying 3 of 4 adjacent fields.
+		hexes := map[arena.Coords]*arena.Hex{
+			{Row: 4, Col: 0}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 0}},
+			{Row: 4, Col: 2}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 3, Col: 1}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 5, Col: 1}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 4}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 6}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 8}:  {Terrain: arena.TerrainEmpty},
+			{Row: 4, Col: 10}: {Terrain: arena.TerrainEmpty},
+			{Row: 4, Col: 12}: {Terrain: arena.TerrainField, Resources: 4, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 14}: {Terrain: arena.TerrainField, Resources: 4, Entity: &arena.Entity{Type: arena.EntityBee, Player: 1}},
+			{Row: 3, Col: 13}: {Terrain: arena.TerrainField, Resources: 4, Entity: &arena.Entity{Type: arena.EntityBee, Player: 1}},
+			{Row: 5, Col: 13}: {Terrain: arena.TerrainField, Resources: 4, Entity: &arena.Entity{Type: arena.EntityBee, Player: 1}},
+			{Row: 3, Col: 11}: {Terrain: arena.TerrainField, Resources: 4},
+			{Row: 5, Col: 11}: {Terrain: arena.TerrainEmpty},
+			{Row: 4, Col: 16}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 1}},
+		}
+		state := &arena.GameState{
+			NumPlayers:      2,
+			Turn:            170,
+			Rules:           defaultTestRules(),
+			PlayerResources: []uint{32, 30},
+			Hexes:           hexes,
+		}
+		orders := New().Decide(context.Background(), state, 0)
+		for _, o := range orders {
+			if o.Type == arena.OrderBuildHive && o.Coords == (arena.Coords{Row: 4, Col: 12}) {
+				t.Fatalf("must NOT build hive at (4,12) when dist 2 from enemy hive with 3 enemy-occupied adj fields, got %+v", o)
+			}
+		}
+	})
+}
+
+func TestV210HiveAdjacentEconomyBalanceAndNoRecruitPingPong(t *testing.T) {
+	t.Run("NoRecruitPingPongBetweenAdjacentRichHiveFields", func(t *testing.T) {
+		// Reproduces 29843.json T51-T59: unlocked bee standing on rich 8-flower hive-adjacent field
+		// (1,15) next to empty neighboring 8-flower hive-adjacent field (2,14) around own hive (2,16).
+		// Must FORAGE (1,15) in place rather than ping-ponging to (2,14)!
+		hexes := make(map[arena.Coords]*arena.Hex)
+		for r := 0; r <= 6; r++ {
+			for c := 0; c <= 20; c++ {
+				if ((r + c) & 1) != 0 {
+					continue
+				}
+				hexes[arena.Coords{Row: r, Col: c}] = &arena.Hex{Terrain: arena.TerrainEmpty}
+			}
+		}
+		hexes[arena.Coords{Row: 2, Col: 16}].Entity = &arena.Entity{Type: arena.EntityHive, Player: 0}
+		// Rich hive-adjacent fields:
+		hexes[arena.Coords{Row: 1, Col: 15}] = &arena.Hex{Terrain: arena.TerrainField, Resources: 8, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}}
+		hexes[arena.Coords{Row: 2, Col: 14}] = &arena.Hex{Terrain: arena.TerrainField, Resources: 8}
+		hexes[arena.Coords{Row: 1, Col: 17}] = &arena.Hex{Terrain: arena.TerrainField, Resources: 8}
+		// Plenty of rich remote fields so minMobileBees is active:
+		for _, rf := range []arena.Coords{
+			{Row: 0, Col: 2}, {Row: 0, Col: 4}, {Row: 0, Col: 6}, {Row: 0, Col: 8}, {Row: 0, Col: 10},
+			{Row: 4, Col: 2}, {Row: 4, Col: 4}, {Row: 4, Col: 6}, {Row: 4, Col: 8}, {Row: 4, Col: 10},
+		} {
+			hexes[rf] = &arena.Hex{Terrain: arena.TerrainField, Resources: 8}
+		}
+		// 4 more mobile bees elsewhere (total 5 bees):
+		for _, bp := range []arena.Coords{{Row: 2, Col: 4}, {Row: 2, Col: 6}, {Row: 2, Col: 8}, {Row: 2, Col: 10}} {
+			hexes[bp].Entity = &arena.Entity{Type: arena.EntityBee, Player: 0}
+		}
+		hexes[arena.Coords{Row: 6, Col: 2}].Entity = &arena.Entity{Type: arena.EntityHive, Player: 1}
+
+		state := &arena.GameState{
+			NumPlayers:      2,
+			Turn:            51,
+			Rules:           defaultTestRules(),
+			PlayerResources: []uint{1, 1},
+			Hexes:           hexes,
+		}
+		orders := New().Decide(context.Background(), state, 0)
+		foragedInPlace := false
+		for _, o := range orders {
+			if o.Coords == (arena.Coords{Row: 1, Col: 15}) {
+				if o.Type == arena.OrderMove {
+					t.Fatalf("bee on rich 8-flower hive-adjacent field (1,15) must NOT be recruited into ping-pong MOVE, got %+v", o)
+				}
+				if o.Type == arena.OrderForage {
+					foragedInPlace = true
+				}
+			}
+		}
+		if !foragedInPlace {
+			t.Fatalf("expected bee at (1,15) to FORAGE in place, got orders=%+v", orders)
+		}
+	})
+
+	t.Run("ReleasesUnthreatenedIdleHiveAdjCampersToProtectEarlyEconomy", func(t *testing.T) {
+		// 8 own bees, 5 of which were previously locked onto safe non-imminent 1-flower hive-adjacent
+		// seeds at Turn 110 (turnsUntilRegrow=10) while 12 rich remote fields sit open!
+		// v2.1.0 MUST release passive 1-flower campers so mobile bees stay active instead of starving economy.
+		b := New()
+		hexes := make(map[arena.Coords]*arena.Hex)
+		for r := 0; r <= 8; r++ {
+			for c := 0; c <= 20; c++ {
+				if ((r + c) & 1) != 0 {
+					continue
+				}
+				hexes[arena.Coords{Row: r, Col: c}] = &arena.Hex{Terrain: arena.TerrainEmpty}
+			}
+		}
+		hive := arena.Coords{Row: 4, Col: 4}
+		hexes[hive].Entity = &arena.Entity{Type: arena.EntityHive, Player: 0}
+		adjSeeds := []arena.Coords{
+			{Row: 3, Col: 3}, {Row: 3, Col: 5}, {Row: 4, Col: 2}, {Row: 4, Col: 6}, {Row: 5, Col: 3},
+		}
+		for _, pos := range adjSeeds {
+			hexes[pos] = &arena.Hex{Terrain: arena.TerrainField, Resources: 1, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}}
+			b.lockedHarvesters[pos] = true
+		}
+		// 3 additional bees elsewhere (total 8 bees).
+		for _, bp := range []arena.Coords{{Row: 2, Col: 6}, {Row: 6, Col: 6}, {Row: 4, Col: 8}} {
+			hexes[bp].Entity = &arena.Entity{Type: arena.EntityBee, Player: 0}
+		}
+		// 12 open rich remote fields:
+		for _, rf := range []arena.Coords{
+			{Row: 1, Col: 9}, {Row: 1, Col: 11}, {Row: 1, Col: 13}, {Row: 2, Col: 10}, {Row: 2, Col: 12}, {Row: 3, Col: 11},
+			{Row: 5, Col: 9}, {Row: 5, Col: 11}, {Row: 5, Col: 13}, {Row: 6, Col: 10}, {Row: 6, Col: 12}, {Row: 7, Col: 11},
+		} {
+			hexes[rf] = &arena.Hex{Terrain: arena.TerrainField, Resources: 8}
+		}
+		hexes[arena.Coords{Row: 4, Col: 20}].Entity = &arena.Entity{Type: arena.EntityHive, Player: 1}
+
+		state := &arena.GameState{
+			NumPlayers:      2,
+			Turn:            110, // turnsUntilRegrow = 10 (> 5)
+			Rules:           defaultTestRules(),
+			PlayerResources: []uint{10, 10},
+			Hexes:           hexes,
+		}
+		_ = b.Decide(context.Background(), state, 0)
+		if len(b.lockedHarvesters) > 2 {
+			t.Fatalf("expected passive 1-flower hive-adjacent campers to unlock when 12 rich remote fields are open (8 own bees), still locked=%d", len(b.lockedHarvesters))
+		}
+	})
+
+	t.Run("ContinuesSpawningAgainstBoomingOpponentDespiteMinorFieldAttrition", func(t *testing.T) {
+		// Reproduces 29814/29840/29845 T160 spawn freeze: 2P regrowth map with 28 alive fields,
+		// 6 dead fields, 12 own bees, 24 observed opponent bees, and 14 flowers in bank.
+		// Bot MUST spawn a bee instead of stalling at 12 bees!
+		b := New()
+		hexes := make(map[arena.Coords]*arena.Hex)
+		for r := 0; r <= 12; r++ {
+			for c := 0; c <= 22; c++ {
+				if ((r + c) & 1) != 0 {
+					continue
+				}
+				hexes[arena.Coords{Row: r, Col: c}] = &arena.Hex{Terrain: arena.TerrainEmpty}
+			}
+		}
+		hexes[arena.Coords{Row: 4, Col: 2}].Entity = &arena.Entity{Type: arena.EntityHive, Player: 0}
+		hexes[arena.Coords{Row: 8, Col: 2}].Entity = &arena.Entity{Type: arena.EntityHive, Player: 0}
+		hexes[arena.Coords{Row: 6, Col: 20}].Entity = &arena.Entity{Type: arena.EntityHive, Player: 1}
+
+		// 12 own bees (leaving spawn hexes open around hives):
+		ownCoords := []arena.Coords{
+			{Row: 3, Col: 1}, {Row: 5, Col: 1}, {Row: 3, Col: 3}, {Row: 5, Col: 3},
+			{Row: 7, Col: 1}, {Row: 9, Col: 1}, {Row: 7, Col: 3}, {Row: 9, Col: 3},
+			{Row: 4, Col: 6}, {Row: 6, Col: 6}, {Row: 8, Col: 6}, {Row: 6, Col: 8},
+		}
+		for _, bp := range ownCoords {
+			hexes[bp].Entity = &arena.Entity{Type: arena.EntityBee, Player: 0}
+		}
+		// 28 alive fields (mix of 1-flower and 2-flower) + 6 dead fields:
+		alivePlaced := 0
+		deadPlaced := 0
+		for r := 1; r <= 11 && (alivePlaced < 28 || deadPlaced < 6); r++ {
+			for c := 4; c <= 18; c++ {
+				if ((r + c) & 1) != 0 {
+					continue
+				}
+				p := arena.Coords{Row: r, Col: c}
+				if hexes[p].Entity != nil {
+					continue
+				}
+				if alivePlaced < 28 {
+					res := uint(1)
+					if alivePlaced%3 == 0 {
+						res = 2
+					}
+					hexes[p].Terrain = arena.TerrainField
+					hexes[p].Resources = res
+					alivePlaced++
+				} else if deadPlaced < 6 {
+					hexes[p].Terrain = arena.TerrainField
+					hexes[p].Resources = 0
+					deadPlaced++
+				}
+			}
+		}
+		// Seed observed opponent bee count at 24:
+		b.mem.observedEnemyBees[1] = 24
+		b.mem.seedVerified = true
+
+		state := &arena.GameState{
+			NumPlayers:      2,
+			Turn:            165,
+			Rules:           defaultTestRules(),
+			PlayerResources: []uint{14, 10},
+			Hexes:           hexes,
+		}
+		orders := b.Decide(context.Background(), state, 0)
+		spawned := false
+		for _, o := range orders {
+			if o.Type == arena.OrderSpawn {
+				spawned = true
+				break
+			}
+		}
+		if !spawned {
+			t.Fatalf("expected bot to SPAWN at 12 bees vs 24 opponent bees on 28-alive-field regrowth map, got orders=%+v", orders)
+		}
+	})
+}
+
+func TestV210UniqueTargetsAndSameTurnPhaseAMoveToPhaseCRelay(t *testing.T) {
+	t.Run("AssignsDistinctFieldsToMobileBeesWithoutDuplicateChasing", func(t *testing.T) {
+		hexes := make(map[arena.Coords]*arena.Hex)
+		for r := 0; r <= 6; r++ {
+			for c := 0; c <= 14; c++ {
+				if ((r + c) & 1) != 0 {
+					continue
+				}
+				hexes[arena.Coords{Row: r, Col: c}] = &arena.Hex{Terrain: arena.TerrainEmpty}
+			}
+		}
+		hexes[arena.Coords{Row: 4, Col: 0}].Entity = &arena.Entity{Type: arena.EntityHive, Player: 0}
+		// 3 mobile empty bees clustered near 3 distinct open 8-flower fields:
+		bees := []arena.Coords{{Row: 4, Col: 4}, {Row: 3, Col: 5}, {Row: 5, Col: 5}}
+		for _, bp := range bees {
+			hexes[bp].Entity = &arena.Entity{Type: arena.EntityBee, Player: 0}
+		}
+		fields := []arena.Coords{{Row: 4, Col: 8}, {Row: 2, Col: 8}, {Row: 6, Col: 8}}
+		for _, fp := range fields {
+			hexes[fp].Terrain = arena.TerrainField
+			hexes[fp].Resources = 8
+		}
+		state := &arena.GameState{
+			NumPlayers:      2,
+			Turn:            15,
+			Rules:           defaultTestRules(),
+			PlayerResources: []uint{0, 0},
+			Hexes:           hexes,
+		}
+		b := New()
+		b.mem.Update(state, 0)
+		ownHives := []arena.Coords{{Row: 4, Col: 0}}
+		staticBlocked := map[arena.Coords]bool{{Row: 4, Col: 0}: true}
+		depositHexes := collectDepositHexes(b.mem, ownHives, staticBlocked)
+		distToDeposit := distanceFieldWeighted(b.mem, depositHexes, staticBlocked, nil, 7)
+		var remEmpty []beeInfo
+		beeBFS := make(map[arena.Coords]bfsPaths)
+		for _, bp := range bees {
+			remEmpty = append(remEmpty, beeInfo{pos: bp})
+			beeBFS[bp] = computeBFSWeighted(b.mem, bp, staticBlocked, nil, 7)
+		}
+		pol := policyForGame(2)
+		targets, _ := assignEmptyBeeTargets(
+			remEmpty, beeBFS, b.mem, b.mem.knownFields(), nil, distToDeposit, staticBlocked,
+			ownHives, nil, nil, nil, arena.Coords{}, false, nil, state, 0, 985, 0.5, pol,
+		)
+		seenGoals := make(map[arena.Coords]bool)
+		for _, g := range targets {
+			seenGoals[g] = true
+		}
+		if len(seenGoals) != 3 {
+			t.Fatalf("expected 3 mobile bees to fan out onto 3 distinct fields without duplicate chasing, got targets=%v", targets)
+		}
+	})
+
+	t.Run("ExecutesPhaseAMoveBeforePhaseCIdleDepositHexRelay", func(t *testing.T) {
+		// Own hive at (4,0); idle locked Hive Harvester at (4,2) on 1-flower seed (depDist=0);
+		// returning carrying bee at (4,6) (depDist=2) moves W to (4,4) in Phase A, adjacent to (4,2).
+		// Idle harvester at (4,2) should emit a Phase C1 relay-take ATTACK E onto (4,4) AFTER (4,6)'s MOVE!
+		b := New()
+		hexes := map[arena.Coords]*arena.Hex{
+			{Row: 4, Col: 0}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 0}},
+			{Row: 4, Col: 2}: {Terrain: arena.TerrainField, Resources: 1, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 4}: {Terrain: arena.TerrainEmpty},
+			{Row: 4, Col: 6}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0, HasFlower: true}},
+			{Row: 3, Col: 1}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 5, Col: 1}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 14}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 1}},
+		}
+		b.lockedHarvesters[arena.Coords{Row: 4, Col: 2}] = true
+		state := &arena.GameState{
+			NumPlayers:      2,
+			Turn:            210, // turnsUntilRegrow = 30
+			Rules:           defaultTestRules(),
+			PlayerResources: []uint{0, 0},
+			Hexes:           hexes,
+		}
+		orders := b.Decide(context.Background(), state, 0)
+		moveIdx := -1
+		relayIdx := -1
+		for i, o := range orders {
+			if o.Type == arena.OrderMove && o.Coords == (arena.Coords{Row: 4, Col: 6}) && o.Coords.Neighbour(o.Direction) == (arena.Coords{Row: 4, Col: 4}) {
+				moveIdx = i
+			}
+			if o.Type == arena.OrderAttack && o.Coords == (arena.Coords{Row: 4, Col: 2}) && o.Coords.Neighbour(o.Direction) == (arena.Coords{Row: 4, Col: 4}) {
+				relayIdx = i
+			}
+		}
+		if moveIdx < 0 || relayIdx < 0 {
+			t.Fatalf("expected Phase A MOVE (4,6)->(4,4) and Phase C1 relay ATTACK (4,2)->(4,4), got orders=%+v", orders)
+		}
+		if !(moveIdx < relayIdx) {
+			t.Fatalf("Phase A carrier MOVE (%d) must precede Phase C1 relay-take ATTACK (%d)", moveIdx, relayIdx)
+		}
+	})
+}
