@@ -1008,3 +1008,454 @@ func TestV210UniqueTargetsAndSameTurnPhaseAMoveToPhaseCRelay(t *testing.T) {
 		}
 	})
 }
+
+func TestV220PlayerCountStrategicBranching(t *testing.T) {
+	t.Run("DistinctMacroAndTacticalProfilesAcross2P3P4P5P6P", func(t *testing.T) {
+		p2 := policyForGame(2)
+		p3 := policyForGame(3)
+		p4 := policyForGame(4)
+		p5 := policyForGame(5)
+		p6 := policyForGame(6)
+
+		if !p2.is2P || p2.isFFA || p2.is3P4P || p2.isCrowded5P6P {
+			t.Fatalf("unexpected 2P flags: %+v", p2)
+		}
+		if !p3.is3P4P || !p3.isFFA || p3.is2P || p3.isCrowded5P6P {
+			t.Fatalf("unexpected 3P flags: %+v", p3)
+		}
+		if !p4.is3P4P || !p4.isFFA || p4.is2P || p4.isCrowded5P6P {
+			t.Fatalf("unexpected 4P flags: %+v", p4)
+		}
+		if !p5.isCrowded5P6P || !p5.isFFA || p5.is2P || p5.is3P4P {
+			t.Fatalf("unexpected 5P flags: %+v", p5)
+		}
+		if !p6.isCrowded5P6P || !p6.isFFA || p6.is2P || p6.is3P4P {
+			t.Fatalf("unexpected 6P flags: %+v", p6)
+		}
+
+		// Verify monotonic density scaling from 2P duel -> 3P/4P multi-front -> 5P/6P crowded arena.
+		if !(p2.hardBeeCap > p3.hardBeeCap && p3.hardBeeCap > p4.hardBeeCap && p4.hardBeeCap > p5.hardBeeCap && p5.hardBeeCap > p6.hardBeeCap) {
+			t.Fatalf("expected strictly decreasing hardBeeCap from 2P to 6P, got %d,%d,%d,%d,%d",
+				p2.hardBeeCap, p3.hardBeeCap, p4.hardBeeCap, p5.hardBeeCap, p6.hardBeeCap)
+		}
+		if !(p2.stealBaseVal > p3.stealBaseVal && p3.stealBaseVal > p4.stealBaseVal && p4.stealBaseVal > p5.stealBaseVal && p5.stealBaseVal > p6.stealBaseVal) {
+			t.Fatalf("expected decreasing stealBaseVal from 2P to 6P, got %.1f,%.1f,%.1f,%.1f,%.1f",
+				p2.stealBaseVal, p3.stealBaseVal, p4.stealBaseVal, p5.stealBaseVal, p6.stealBaseVal)
+		}
+		if !(p6.oscillationPenalty > p4.oscillationPenalty && p4.oscillationPenalty > p2.oscillationPenalty) {
+			t.Fatalf("expected stronger anti-oscillation hysteresis in crowded arenas, got 2P=%.1f 4P=%.1f 6P=%.1f",
+				p2.oscillationPenalty, p4.oscillationPenalty, p6.oscillationPenalty)
+		}
+		if !(p6.centralClusterFieldPenalty > p4.centralClusterFieldPenalty && p2.centralClusterFieldPenalty == 0) {
+			t.Fatalf("expected stronger central cluster avoidance in 6P vs 4P vs 2P, got %.1f,%.1f,%.1f",
+				p2.centralClusterFieldPenalty, p4.centralClusterFieldPenalty, p6.centralClusterFieldPenalty)
+		}
+		// Blind-FOV 5P must never rush a 4-bee Hive #2, whereas symmetric 6P permits rich 4-bee rush.
+		if p5.minBeesSecondHiveRich != 5 || p6.minBeesSecondHiveRich != 4 {
+			t.Fatalf("expected minBeesSecondHiveRich 5P=5, 6P=4, got 5P=%d 6P=%d",
+				p5.minBeesSecondHiveRich, p6.minBeesSecondHiveRich)
+		}
+	})
+
+	t.Run("Crowded6PRetainsHiveAdjacentLocksAndAvoidsCentralMoshPit", func(t *testing.T) {
+		// In 6P after rich local fields drain (all hive-adjacent & distant remote fields at 1 flower,
+		// with distant enemy-side rich fields far across the map), our Hive Harvesters MUST stay 100% locked!
+		b := New()
+		hexes := make(map[arena.Coords]*arena.Hex)
+		for r := 0; r <= 10; r++ {
+			for c := 0; c <= 26; c++ {
+				if ((r + c) & 1) != 0 {
+					continue
+				}
+				hexes[arena.Coords{Row: r, Col: c}] = &arena.Hex{Terrain: arena.TerrainEmpty}
+			}
+		}
+		ownHive := arena.Coords{Row: 4, Col: 2}
+		hexes[ownHive].Entity = &arena.Entity{Type: arena.EntityHive, Player: 0}
+		adjSeeds := []arena.Coords{
+			{Row: 3, Col: 1}, {Row: 3, Col: 3}, {Row: 4, Col: 0}, {Row: 4, Col: 4}, {Row: 5, Col: 1}, {Row: 5, Col: 3},
+		}
+		for _, pos := range adjSeeds {
+			hexes[pos] = &arena.Hex{Terrain: arena.TerrainField, Resources: 1, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}}
+			b.lockedHarvesters[pos] = true
+		}
+		// 3 mobile bees (total 9 bees).
+		for _, bp := range []arena.Coords{{Row: 2, Col: 4}, {Row: 6, Col: 4}, {Row: 4, Col: 6}} {
+			hexes[bp].Entity = &arena.Entity{Type: arena.EntityBee, Player: 0}
+		}
+		// Enemy hive on the far side with many far-map remote fields (20 fields at 1-8 flowers, dist > 8).
+		enemyHive := arena.Coords{Row: 4, Col: 24}
+		hexes[enemyHive].Entity = &arena.Entity{Type: arena.EntityHive, Player: 1}
+		for r := 1; r <= 9; r += 2 {
+			for c := 17; c <= 23; c += 2 {
+				if ((r + c) & 1) != 0 {
+					continue
+				}
+				p := arena.Coords{Row: r, Col: c}
+				if hexes[p] != nil && hexes[p].Entity == nil {
+					hexes[p].Terrain = arena.TerrainField
+					hexes[p].Resources = 4
+				}
+			}
+		}
+		state := &arena.GameState{
+			NumPlayers:      6,
+			Turn:            210, // Past 6P early boom cutoff; far-map fields must not unlock our ranch!
+			Rules:           defaultTestRules(),
+			PlayerResources: []uint{40, 40, 40, 40, 40, 40},
+			Hexes:           hexes,
+		}
+		_ = b.Decide(context.Background(), state, 0)
+		if len(b.lockedHarvesters) != len(adjSeeds) {
+			t.Fatalf("expected all %d 6P hive-adjacent harvesters to stay locked, got %d", len(adjSeeds), len(b.lockedHarvesters))
+		}
+
+		// Also verify 6P field targeting prefers a clean own-side edge field over a 3-enemy central mosh pit
+		// at identical travel distance.
+		pol6 := policyForGame(6)
+		cleanEdge := arena.Coords{Row: 2, Col: 6}
+		moshPit := arena.Coords{Row: 6, Col: 14}
+		ownHives := []arena.Coords{ownHive}
+		enemyHives := []arena.Coords{enemyHive}
+		moshEnemies := []enemyBeeInfo{
+			{pos: arena.Coords{Row: 6, Col: 12}, player: 1},
+			{pos: arena.Coords{Row: 5, Col: 15}, player: 2},
+			{pos: arena.Coords{Row: 7, Col: 15}, player: 3},
+		}
+		kh := knownHex{terrain: arena.TerrainField, resources: 6, lastSeenTurn: state.Turn, directlySeen: true}
+		scEdge := scoreFieldTargetWithQueue(cleanEdge, kh, 5, 3, 3, 0, state, b.mem, ownHives, moshEnemies, enemyHives, pol6)
+		scMosh := scoreFieldTargetWithQueue(moshPit, kh, 5, 3, 3, 0, state, b.mem, ownHives, moshEnemies, enemyHives, pol6)
+		if !(scEdge > scMosh+8.0) {
+			t.Fatalf("expected 6P clean edge field (%.2f) to strongly outscore 3-enemy central mosh pit (%.2f)", scEdge, scMosh)
+		}
+	})
+
+	t.Run("ThreeFourPlayerCrossfireTieBreakAndDominantLeaderFocus", func(t *testing.T) {
+		// Verify 4P crossfire tie-break penalizes a hive site within dist <= 4 of 2 distinct rivals' hives
+		// compared to an otherwise identical clean wing site, AND dominantOpp boosts leader steals/intercepts
+		// while suppressing deep non-leader chases far from home.
+		state := &arena.GameState{
+			NumPlayers:      4,
+			Turn:            150,
+			Rules:           defaultTestRules(),
+			PlayerResources: []uint{80, 140, 75, 70},
+			Hexes:           make(map[arena.Coords]*arena.Hex),
+		}
+		pol4 := policyForGame(4)
+		pol4.dominantOpp = 1 // Player 1 is dominant scoreboard leader.
+
+		distToDep := map[arena.Coords]int{
+			{Row: 4, Col: 10}: 3,
+			{Row: 4, Col: 8}:  3,
+		}
+		enemyHives := []arena.Coords{{Row: 4, Col: 16}}
+		enemyBees := []enemyBeeInfo{
+			{pos: arena.Coords{Row: 4, Col: 8}, hasFlower: true, player: 1},
+			{pos: arena.Coords{Row: 4, Col: 8}, hasFlower: true, player: 2},
+		}
+		// Carrier steal score MUST strongly prioritize dominantOpp (player 1) over lagging player 2.
+		scStealLeader := evalCarrierStealAttack(state, arena.Coords{Row: 4, Col: 6}, arena.Coords{Row: 4, Col: 8}, 1, 3, enemyBees[:1], enemyHives, map[arena.Coords]int{}, false, 0.5, false, 500, pol4)
+		scStealLaggard := evalCarrierStealAttack(state, arena.Coords{Row: 4, Col: 6}, arena.Coords{Row: 4, Col: 8}, 2, 3, enemyBees[1:], enemyHives, map[arena.Coords]int{}, false, 0.5, false, 500, pol4)
+		if !(scStealLeader > scStealLaggard*1.4) {
+			t.Fatalf("expected 4P dominantOpp steal (%.2f) to strongly exceed laggard steal (%.2f)", scStealLeader, scStealLaggard)
+		}
+
+		// Deep chase far from home (dBI=2, dHome=3) ahead of enemy carrier heading to (4,16) must target
+		// dominantOpp (player 1) and skip lagging opponent (player 2) to avoid 1v1 FFA attrition wars!
+		_, okLeader := evalCarrierIntercept(state, arena.Coords{Row: 4, Col: 14}, arena.Coords{Row: 4, Col: 8}, 1, arena.Coords{Row: 4, Col: 10}, 2, distToDep, enemyBees[:1], enemyHives, 500, 0.5, pol4)
+		_, okLaggard := evalCarrierIntercept(state, arena.Coords{Row: 4, Col: 14}, arena.Coords{Row: 4, Col: 8}, 2, arena.Coords{Row: 4, Col: 10}, 2, distToDep, enemyBees[1:], enemyHives, 500, 0.5, pol4)
+		if !okLeader || okLaggard {
+			t.Fatalf("expected 4P deep intercept to target dominantOpp (ok=%v) and skip lagging rival (ok=%v)", okLeader, okLaggard)
+		}
+	})
+
+	t.Run("PlacementDisciplineWaitsForNearbyMegaClusterOver1AdjTile", func(t *testing.T) {
+		// Bee standing on a mediocre 1-adjacent-field tile (4,8) while a prime 5-adjacent-field cluster
+		// center (4,16) is 4 hexes away (within wait radius 8). Must NOT build on (4,8)!
+		hexes := make(map[arena.Coords]*arena.Hex)
+		for r := 0; r <= 8; r++ {
+			for c := 0; c <= 24; c++ {
+				if ((r + c) & 1) != 0 {
+					continue
+				}
+				hexes[arena.Coords{Row: r, Col: c}] = &arena.Hex{Terrain: arena.TerrainEmpty}
+			}
+		}
+		hexes[arena.Coords{Row: 4, Col: 0}].Entity = &arena.Entity{Type: arena.EntityHive, Player: 0}
+		for _, bp := range []arena.Coords{{Row: 3, Col: 1}, {Row: 5, Col: 1}, {Row: 4, Col: 2}, {Row: 4, Col: 4}, {Row: 4, Col: 8}} {
+			hexes[bp].Entity = &arena.Entity{Type: arena.EntityBee, Player: 0}
+		}
+		// Mediocre 1-adjF site at (4,8): only (3,9) and (5,9) nearby (1-2 fields).
+		hexes[arena.Coords{Row: 3, Col: 9}] = &arena.Hex{Terrain: arena.TerrainField, Resources: 8}
+		hexes[arena.Coords{Row: 2, Col: 10}] = &arena.Hex{Terrain: arena.TerrainField, Resources: 8}
+		hexes[arena.Coords{Row: 5, Col: 11}] = &arena.Hex{Terrain: arena.TerrainField, Resources: 8}
+		// Prime 5-adjF mega-cluster centered on (4,16):
+		for _, fp := range []arena.Coords{{Row: 3, Col: 15}, {Row: 3, Col: 17}, {Row: 4, Col: 14}, {Row: 4, Col: 18}, {Row: 5, Col: 15}} {
+			hexes[fp] = &arena.Hex{Terrain: arena.TerrainField, Resources: 8}
+		}
+		hexes[arena.Coords{Row: 4, Col: 24}].Entity = &arena.Entity{Type: arena.EntityHive, Player: 1}
+
+		state := &arena.GameState{
+			NumPlayers:      3,
+			Turn:            42,
+			Rules:           defaultTestRules(),
+			PlayerResources: []uint{20, 0, 0},
+			Hexes:           hexes,
+		}
+		orders := New().Decide(context.Background(), state, 0)
+		for _, o := range orders {
+			if o.Type == arena.OrderBuildHive && o.Coords == (arena.Coords{Row: 4, Col: 8}) {
+				t.Fatalf("placement discipline MUST wait for nearby 5-adjF mega-cluster instead of building on 1-adjF (4,8), got %+v", o)
+			}
+		}
+	})
+}
+
+func TestV220OnlineOpponentArchetypeCounters(t *testing.T) {
+	t.Run("DetectsSwarmBoomerAndAdaptsPolicyFromFOVOnly", func(t *testing.T) {
+		mem := newMapMemory()
+		mem.observedEnemyBees[1] = 22 // Opponent booming to 22 bees by Turn 115!
+		mem.enemyLastBeeCount[1] = 22
+		mem.enemyPeakHives[1] = 2
+
+		state := &arena.GameState{
+			NumPlayers:      2,
+			Turn:            115,
+			Rules:           defaultTestRules(),
+			PlayerResources: []uint{10, 10},
+		}
+		ownHives := []arena.Coords{{Row: 4, Col: 0}}
+		nearEnemy := []enemyBeeInfo{{pos: arena.Coords{Row: 4, Col: 6}, player: 1}}
+
+		base := policyForGame(2)
+		adapted := adaptPolicyOnline(base, mem, state, 0, 14, 2, ownHives, nearEnemy)
+		if !adapted.intel.hasSwarmBoomer {
+			t.Fatalf("expected Swarm-Boomer detection for 22 enemy bees at Turn 115, intel=%+v", adapted.intel)
+		}
+		if !(adapted.spawnMargin < base.spawnMargin && adapted.beeFloorBonus > base.beeFloorBonus) {
+			t.Fatalf("expected Swarm-Boomer counter to lower spawnMargin (%.2f vs %.2f) and raise beeFloorBonus (%d vs %d)",
+				adapted.spawnMargin, base.spawnMargin, adapted.beeFloorBonus, base.beeFloorBonus)
+		}
+		if !(adapted.hiveDefenseRadius >= 4 && adapted.guardBonus >= 1 && adapted.carrierSafetyMult > base.carrierSafetyMult) {
+			t.Fatalf("expected Swarm-Boomer counter to widen defense radius & carrier safety, got %+v", adapted)
+		}
+	})
+
+	t.Run("DetectsStunAggroFromLiveFOVDiffsAndHardensDefense", func(t *testing.T) {
+		mem := newMapMemory()
+		ownHives := []arena.Coords{{Row: 4, Col: 0}}
+		// Simulate turns where our bee at (4,4) attempts MOVE E into empty (4,6) while an adjacent
+		// enemy at (3,5) steals our flower on even turns and stuns our empty bee in place on odd turns!
+		for turn := uint(40); turn <= 47; turn++ {
+			st := &arena.GameState{
+				NumPlayers:      2,
+				Turn:            turn,
+				Rules:           defaultTestRules(),
+				PlayerResources: []uint{10, 10},
+				Hexes: map[arena.Coords]*arena.Hex{
+					{Row: 4, Col: 0}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 0}},
+					{Row: 4, Col: 4}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0, HasFlower: turn%3 == 0}},
+					{Row: 4, Col: 6}: {Terrain: arena.TerrainEmpty},
+					{Row: 3, Col: 5}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 1, HasFlower: turn%3 == 1}},
+				},
+			}
+			mem.UpdateWithContext(context.Background(), st, 0)
+			mem.recordOwnTurnPlans(st, 0, []*arena.Order{
+				{Type: arena.OrderMove, Player: 0, Coords: arena.Coords{Row: 4, Col: 4}, Direction: arena.DirE},
+			}, ownHives)
+		}
+		checkState := &arena.GameState{NumPlayers: 2, Turn: 48, Rules: defaultTestRules()}
+		intel := mem.summarizeOpponents(checkState, 0)
+		if mem.enemyStunsOnUs[1] == 0 || mem.enemyStealsOnUs[1] == 0 {
+			t.Fatalf("expected FOV diff tracking to detect enemy stuns (%d) and steals (%d)",
+				mem.enemyStunsOnUs[1], mem.enemyStealsOnUs[1])
+		}
+		if !intel.hasStunAggro {
+			t.Fatalf("expected Stun-Aggro archetype detection from live FOV diffs, intel=%+v", intel)
+		}
+		base := policyForGame(4)
+		adapted := adaptPolicyOnline(base, mem, checkState, 0, 10, 2, ownHives, []enemyBeeInfo{{pos: arena.Coords{Row: 3, Col: 5}, player: 1}})
+		if !(adapted.carrierSafetyMult > base.carrierSafetyMult && adapted.enemyClusterPenalty > base.enemyClusterPenalty && adapted.hiveDefenseRadius >= 4) {
+			t.Fatalf("expected Stun-Aggro counter to raise carrierSafetyMult/enemyClusterPenalty/defenseRadius, got %+v", adapted)
+		}
+	})
+
+	t.Run("DetectsFastExpanderAndPassiveLeanOpponents", func(t *testing.T) {
+		// Fast Multi-Hive Expander: Hive #2 by Turn 45, 3 hives by Turn 95.
+		memExp := newMapMemory()
+		memExp.enemyPeakHives[2] = 3
+		memExp.enemyFirstHive2Turn[2] = 45
+		memExp.observedEnemyBees[2] = 12
+		stExp := &arena.GameState{NumPlayers: 4, Turn: 120, Rules: defaultTestRules()}
+		base4 := policyForGame(4)
+		adaptedExp := adaptPolicyOnline(base4, memExp, stExp, 0, 14, 2, []arena.Coords{{Row: 4, Col: 0}}, nil)
+		if !adaptedExp.intel.hasFastExpander || adaptedExp.intel.fastExpanderID != 2 {
+			t.Fatalf("expected Fast-Expander detection for player 2, intel=%+v", adaptedExp.intel)
+		}
+		if !(adaptedExp.hiveInfraBonus > 0 && adaptedExp.blockerBonus >= 1) {
+			t.Fatalf("expected Fast-Expander counter to boost hiveInfraBonus (%.1f) and blockerBonus (%d)",
+				adaptedExp.hiveInfraBonus, adaptedExp.blockerBonus)
+		}
+
+		// Passive Lean lobby in 6P: all observed opponents have <= 9 bees, <= 2 hives, low aggression at Turn 180.
+		memLean := newMapMemory()
+		for p := 1; p < 6; p++ {
+			memLean.observedEnemyBees[p] = 8
+			memLean.enemyPeakHives[p] = 2
+			memLean.enemyObservedBeeTurns[p] = 40
+		}
+		stLean := &arena.GameState{NumPlayers: 6, Turn: 180, Rules: defaultTestRules()}
+		base6 := policyForGame(6)
+		adaptedLean := adaptPolicyOnline(base6, memLean, stLean, 0, 12, 2, []arena.Coords{{Row: 4, Col: 0}}, nil)
+		if !adaptedLean.intel.allPassiveLean {
+			t.Fatalf("expected Passive-Lean detection across all 6P rivals, intel=%+v", adaptedLean.intel)
+		}
+		if !(adaptedLean.spawnMargin > base6.spawnMargin && adaptedLean.beeFloorBonus < 0) {
+			t.Fatalf("expected Passive-Lean counter to tighten spawnMargin (%.2f vs %.2f) and lower beeFloorBonus (%d)",
+				adaptedLean.spawnMargin, base6.spawnMargin, adaptedLean.beeFloorBonus)
+		}
+	})
+}
+
+func TestV220EndgameDepositConversionAndDenial(t *testing.T) {
+	t.Run("ZeroSlackCarrierOverridesDetourAndGetsTopUrgency", func(t *testing.T) {
+		state := &arena.GameState{
+			NumPlayers:      2,
+			Turn:            996, // remTurns = 4 -> a carrier at depDist=3 has zero slack (3 moves + 1 deposit = 4)!
+			Rules:           defaultTestRules(),
+			PlayerResources: []uint{200, 195},
+		}
+		mem := newMapMemory()
+		pol := policyForGame(2)
+		pol.protectLead2P = true
+
+		// Step onto (4,4) (depDist=2, adjacent to empty enemy at (3,5)) vs staying/detouring at (4,6) (depDist=3, safe).
+		// Normally a carrier detours to avoid enemy penalty (-24), but with ZERO slack (remTurns=4, depDist=3),
+		// stepping closer to deposit MUST beat staying at depDist=3 so the flower actually banks before T1000!
+		distToDep := map[arena.Coords]int{
+			{Row: 4, Col: 2}: 0,
+			{Row: 4, Col: 4}: 2,
+			{Row: 4, Col: 6}: 3,
+		}
+		enemies := []enemyBeeInfo{{pos: arena.Coords{Row: 3, Col: 5}, hasFlower: false, player: 1}}
+		scStay := evalBeePosition(arena.Coords{Row: 4, Col: 6}, true, arena.Coords{}, false, mem, state, distToDep, nil, enemies, nil, 0.5, 4, pol)
+		scSprint := evalBeePosition(arena.Coords{Row: 4, Col: 4}, true, arena.Coords{}, false, mem, state, distToDep, nil, enemies, nil, 0.5, 4, pol)
+		if !(scSprint > scStay) {
+			t.Fatalf("expected zero-slack endgame carrier sprint (%.2f) to beat detour/stay (%.2f)", scSprint, scStay)
+		}
+
+		// Verify zero-slack carrier gets maximum urgency (3) even when not yet adjacent to an enemy!
+		mv := plannedMove{
+			from: arena.Coords{Row: 4, Col: 6},
+			to:   arena.Coords{Row: 4, Col: 4},
+			bee:  beeInfo{pos: arena.Coords{Row: 4, Col: 6}, hasFlower: true},
+		}
+		if urg := classifyMoveUrgency(mv, false, distToDep, nil, state, 4); urg != 3 {
+			t.Fatalf("expected zero-slack endgame carrier to receive urgency=3, got %d", urg)
+		}
+	})
+
+	t.Run("EmergencySaveRelayRescuesBorderlineEndgameCarrier", func(t *testing.T) {
+		// Carrying bee at (4,6) (depDist=2) moves W to (4,4) (depDist=1).
+		// Idle bee at (4,2) (depDist=0, boxed in except for (4,4)) has an enemy bee at dist 2 (2,2).
+		//  - At midgame Turn 500: non-emergency dynamic relay is suppressed to avoid dist-2 enemy steals.
+		//  - At Turn 998 (remTurns=2, post-move depDist=1 == remTurns-1): carrier cannot deposit alone,
+		//    so emergency endgame save relay MUST override the dist-2 guard and rescue the flower!
+		buildState := func(turn uint) *arena.GameState {
+			return &arena.GameState{
+				NumPlayers:      2,
+				Turn:            turn,
+				Rules:           defaultTestRules(),
+				PlayerResources: []uint{150, 150},
+				Hexes: map[arena.Coords]*arena.Hex{
+					{Row: 4, Col: 0}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 0}},
+					{Row: 4, Col: 2}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+					{Row: 4, Col: 4}: {Terrain: arena.TerrainEmpty},
+					{Row: 4, Col: 6}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0, HasFlower: true}},
+					{Row: 8, Col: 0}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+					{Row: 8, Col: 2}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+					{Row: 2, Col: 0}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 1}}, // dist 2 NW from (4,2)!
+					{Row: 0, Col: 0}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 1}},
+				},
+			}
+		}
+
+		// Midgame Turn 500: dist-2 enemy suppresses non-emergency relay.
+		midOrders := New().Decide(context.Background(), buildState(500), 0)
+		for _, o := range midOrders {
+			if o.Type == arena.OrderAttack && o.Coords == (arena.Coords{Row: 4, Col: 2}) && o.Direction == arena.DirE {
+				t.Fatalf("expected non-emergency Turn 500 relay to be suppressed with enemy at dist 2, got %+v", o)
+			}
+		}
+
+		// Endgame Turn 998 (remTurns=2): emergency save relay MUST execute!
+		endOrders := New().Decide(context.Background(), buildState(998), 0)
+		movedWest := false
+		relayed := false
+		for _, o := range endOrders {
+			if o.Type == arena.OrderMove && o.Coords == (arena.Coords{Row: 4, Col: 6}) && o.Direction == arena.DirW {
+				movedWest = true
+			}
+			if o.Type == arena.OrderAttack && o.Coords == (arena.Coords{Row: 4, Col: 2}) && o.Direction == arena.DirE {
+				relayed = true
+			}
+		}
+		if !movedWest || !relayed {
+			t.Fatalf("expected emergency endgame save relay (4,6)->(4,4) & (4,2) ATTACK E despite dist-2 enemy, got orders=%+v", endOrders)
+		}
+	})
+
+	t.Run("FinalDrainActivatesWinningCollectorAndBoostsEndgameDenial", func(t *testing.T) {
+		// Same winning-passive-race dry map as TestV2RemoteCollectorHoldWhenWinningPassiveRace,
+		// EXCEPT now at Turn 970 (remTurns=30, fieldRemainingRegrowthTicks=0): final drain MUST
+		// activate the locked Collector to harvest & relay flowers into score before T1000!
+		b := New()
+		state := &arena.GameState{
+			NumPlayers:      2,
+			Turn:            970,
+			Rules:           defaultTestRules(),
+			PlayerResources: []uint{200, 120},
+			Hexes: map[arena.Coords]*arena.Hex{
+				{Row: 4, Col: 0}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 0}},
+				{Row: 4, Col: 2}:  {Terrain: arena.TerrainField, Resources: 4, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+				{Row: 4, Col: 4}:  {Terrain: arena.TerrainEmpty},
+				{Row: 4, Col: 6}:  {Terrain: arena.TerrainEmpty},
+				{Row: 4, Col: 8}:  {Terrain: arena.TerrainEmpty},
+				{Row: 4, Col: 10}: {Terrain: arena.TerrainEmpty},
+				{Row: 4, Col: 12}: {Terrain: arena.TerrainField, Resources: 4, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+				{Row: 3, Col: 11}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+				{Row: 5, Col: 11}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+				{Row: 2, Col: 6}:  {Terrain: arena.TerrainField, Resources: 0},
+				{Row: 2, Col: 8}:  {Terrain: arena.TerrainField, Resources: 0},
+				{Row: 2, Col: 10}: {Terrain: arena.TerrainField, Resources: 0},
+				{Row: 6, Col: 6}:  {Terrain: arena.TerrainField, Resources: 0},
+				{Row: 6, Col: 8}:  {Terrain: arena.TerrainField, Resources: 0},
+				{Row: 6, Col: 10}: {Terrain: arena.TerrainField, Resources: 0},
+				{Row: 4, Col: 20}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 1}},
+			},
+		}
+		b.mem.seedVerified = true
+		b.lockedCollectors[arena.Coords{Row: 4, Col: 12}] = true
+
+		orders := b.Decide(context.Background(), state, 0)
+		collectorForaged := false
+		for _, o := range orders {
+			if o.Type == arena.OrderForage && o.Coords == (arena.Coords{Row: 4, Col: 12}) {
+				collectorForaged = true
+			}
+		}
+		if !collectorForaged {
+			t.Fatalf("expected locked Collector at (4,12) to activate final-drain FORAGE at Turn 970, got orders=%+v", orders)
+		}
+
+		// Also verify endgame carrier denial score jumps strongly in the final 45 turns.
+		pol2 := policyForGame(2)
+		enemyHives := []arena.Coords{{Row: 4, Col: 20}}
+		eb := []enemyBeeInfo{{pos: arena.Coords{Row: 4, Col: 18}, hasFlower: true, player: 1}}
+		scMid := evalCarrierStealAttack(state, arena.Coords{Row: 4, Col: 16}, arena.Coords{Row: 4, Col: 18}, 1, 5, eb, enemyHives, map[arena.Coords]int{}, false, 0.5, false, 500, pol2)
+		scEnd := evalCarrierStealAttack(state, arena.Coords{Row: 4, Col: 16}, arena.Coords{Row: 4, Col: 18}, 1, 5, eb, enemyHives, map[arena.Coords]int{}, false, 0.5, false, 20, pol2)
+		if !(scEnd > scMid*1.35) {
+			t.Fatalf("expected endgame carrier denial steal (%.2f) to significantly exceed midgame (%.2f)", scEnd, scMid)
+		}
+	})
+}

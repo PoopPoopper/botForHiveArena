@@ -46,6 +46,7 @@ type roleState struct {
 	isEndgame          bool
 	ourProjected       float64
 	bestEnemyProjected float64
+	dominantOpp        int
 }
 
 func newRoleState(numBees int) *roleState {
@@ -53,6 +54,7 @@ func newRoleState(numBees int) *roleState {
 		roleByBee:        make(map[arena.Coords]beeRole, numBees),
 		goalByBee:        make(map[arena.Coords]arena.Coords, numBees),
 		lockedStationary: make(map[arena.Coords]bool, numBees),
+		dominantOpp:      -1,
 	}
 }
 
@@ -112,9 +114,14 @@ func (b *Bot) computeRoleState(
 	richRemoteFields := 0
 	openRichHiveAdj := 0
 
-	// Exclude enemy-hive-adjacent fields from open richRemoteFields so enemy home fields
-	// don't distort our mobile-workforce vs. stationary-ranching balance.
+	// Exclude enemy-hive-adjacent fields AND distant far-map fields belonging to other players
+	// (critical in 5P/6P where 20-40 remote fields across the map previously inflated minMobileBees
+	// and unlocked our own stationary Hive Harvesters, leaving 40-50% of our hive-adjacent slots empty!).
 	openRichRemote := 0
+	localRemoteRadius := pol.localRemoteRadius
+	if localRemoteRadius <= 0 {
+		localRemoteRadius = 10
+	}
 	for _, f := range knownFields {
 		kh, ok := b.mem.known[f]
 		if !ok || kh.terrain != arena.TerrainField || kh.resources == 0 {
@@ -133,7 +140,15 @@ func (b *Bot) computeRoleState(
 			if kh.resources >= 2 {
 				richRemoteFields++
 				if !isAdjacentToCoords(f, enemyHives) {
-					openRichRemote++
+					dDep := lookupDist(distToDeposit, f)
+					if dDep >= infDist && len(ownHives) > 0 {
+						dDep = max(0, nearestDistance(f, ownHives)-1)
+					}
+					onOurSide := len(enemyHives) == 0 || len(ownHives) == 0 ||
+						nearestDistance(f, ownHives) <= nearestDistance(f, enemyHives)+2
+					if dDep <= localRemoteRadius && (!pol.isCrowded5P6P || onOurSide || dDep <= 6) {
+						openRichRemote++
+					}
 				}
 			}
 		}
@@ -200,35 +215,73 @@ func (b *Bot) computeRoleState(
 		}
 	}
 
-	// Keep enough mobile bees during early/mid expansion so locking passive 1-flower Hive Harvesters
-	// NEVER starves early-game foraging, scouting, bee spawning, or hive expansion!
-	// Active hive-adjacent harvesting (res >= 2 / carrying / harvNow) ALWAYS locks in Phase C4
-	// (highest income rate in the game, 0.5 fl/turn + full steal immunity), while idle 1-flower
-	// campers are gated by minMobileBees and released while open rich remote fields remain!
+	// Keep enough mobile bees during early/mid rich-field booms so locking passive 1-flower Hive
+	// Harvesters NEVER starves early foraging, bee spawning, or hive expansion — while strictly
+	// locking 100% of our hive-adjacent ranches once local rich fields drain (fixing v2.1.0's 6P
+	// mid/late hive-adjacent abandonment where 1-flower remote fields kept minMobileBees elevated!).
 	minMobileBees := 0
-	if state.NumPlayers > 1 && !rs.isDryMap {
+	unlockCutoffTurn := uint(250)
+	if state.NumPlayers >= 6 {
+		unlockCutoffTurn = 175
+	} else if state.NumPlayers == 5 {
+		unlockCutoffTurn = 210
+	} else if pol.is3P4P {
+		unlockCutoffTurn = 230
+	}
+	if state.NumPlayers > 1 && !rs.isDryMap && state.Turn < unlockCutoffTurn {
 		switch {
-		case openRichRemote >= 10:
-			minMobileBees = max(10, (len(ownBees)*3)/4)
-			if len(ownBees) < 16 {
-				minMobileBees = max(minMobileBees, len(ownBees)-1)
+		case pol.isCrowded5P6P:
+			// Crowded 5P/6P: harvest local rich 8-flower patches vigorously during early boom,
+			// then immediately staff 100% of zero-travel hive-adjacent ranches once rich fields drain!
+			switch {
+			case openRichRemote >= 10:
+				minMobileBees = min(len(ownBees)-1, max(7, (len(ownBees)*2)/3))
+			case openRichRemote >= 5:
+				minMobileBees = min(len(ownBees)-2, max(5, len(ownBees)/2))
+			case openRichRemote >= 3:
+				minMobileBees = min(4, max(2, len(ownBees)/3))
 			}
-		case openRichRemote >= 5:
-			minMobileBees = max(8, (len(ownBees)*2)/3)
-			if len(ownBees) < 18 {
-				minMobileBees = max(minMobileBees, len(ownBees)-2)
+		case pol.is3P4P:
+			switch {
+			case openRichRemote >= 10:
+				minMobileBees = max(9, (len(ownBees)*3)/4)
+				if len(ownBees) < 16 {
+					minMobileBees = max(minMobileBees, len(ownBees)-1)
+				}
+			case openRichRemote >= 5:
+				minMobileBees = max(7, (len(ownBees)*2)/3)
+				if len(ownBees) < 18 {
+					minMobileBees = max(minMobileBees, len(ownBees)-2)
+				}
+			case openRichRemote >= 3:
+				minMobileBees = max(5, len(ownBees)/2)
+			case len(ownHives) < targetHives && state.Turn < 200 && openRichRemote >= 1:
+				minMobileBees = max(4, len(ownBees)/3)
 			}
-		case openRichRemote >= 3:
-			minMobileBees = max(6, len(ownBees)/2)
-			if state.Turn < 200 && len(ownBees) < 16 {
-				minMobileBees = max(minMobileBees, (len(ownBees)*2)/3)
+		default: // 2P zero-sum duel: strong early mobility to boom rapidly and contest mid-map!
+			switch {
+			case openRichRemote >= 10:
+				minMobileBees = max(10, (len(ownBees)*3)/4)
+				if len(ownBees) < 16 {
+					minMobileBees = max(minMobileBees, len(ownBees)-1)
+				}
+			case openRichRemote >= 5:
+				minMobileBees = max(8, (len(ownBees)*2)/3)
+				if len(ownBees) < 18 {
+					minMobileBees = max(minMobileBees, len(ownBees)-2)
+				}
+			case openRichRemote >= 3:
+				minMobileBees = max(6, len(ownBees)/2)
+				if state.Turn < 200 && len(ownBees) < 16 {
+					minMobileBees = max(minMobileBees, (len(ownBees)*2)/3)
+				}
+			case len(ownHives) < targetHives && state.Turn < 220 && openRichRemote >= 1:
+				minMobileBees = max(4, len(ownBees)/3)
 			}
-		case len(ownHives) < targetHives && state.Turn < 240 && openRichRemote >= 1:
-			minMobileBees = max(4, len(ownBees)/3)
 		}
-		// On large high-field maps (e.g., 3P/4P with 18+ alive remote fields), keep enough mobile
-		// bees to harvest regrowing remote fields instead of parking half the army idle on 1-fl seeds.
-		if len(remoteAliveFields) >= 18 && len(ownBees) >= 14 {
+		// On large 2P/3P/4P maps with plenty of open rich remote fields still alive, keep enough
+		// mobile bees to harvest them; NEVER let 1-flower remote fields block hive-adjacent locking!
+		if !pol.isCrowded5P6P && openRichRemote >= 3 && len(remoteAliveFields) >= 18 && len(ownBees) >= 14 {
 			wantRemoteMobile := min(len(ownBees)/2, max(6, len(remoteAliveFields)/3))
 			if wantRemoteMobile > minMobileBees {
 				minMobileBees = wantRemoteMobile
@@ -253,12 +306,15 @@ func (b *Bot) computeRoleState(
 		return harvestableAmount(state, b.mem, pos, res, 0, hiveTicks, ownHives, enemyBees, enemyHives) > 0
 	}
 
-	// Unlock passive idle 1-flower hive-adjacent campers whenever locking them starves our
-	// required mobile workforce while rich remote patches are still open (fixing the one-way
-	// lock trapdoor that froze 40-55% of bees at T100-T150). NEVER unlock a harvester that is
-	// actively carrying, harvesting (res >= 2 / harvNow), within 5 turns of regrowth, or
-	// threatened by an enemy bee within 3 hexes!
-	if state.NumPlayers > 1 && !rs.isDryMap && openRichRemote >= 3 && len(b.lockedHarvesters)+minMobileBees > len(ownBees) {
+	// Unlock passive idle 1-flower hive-adjacent campers ONLY during early expansion (Turn < unlockCutoffTurn)
+	// when local rich remote fields are open and mobile workforce falls below minMobileBees.
+	// NEVER unlock a harvester that is actively carrying, harvesting (res >= 2 / harvNow), within
+	// 5 turns of regrowth, or threatened by an enemy bee within hiveDefenseRadius!
+	guardRad := pol.hiveDefenseRadius
+	if guardRad < 3 {
+		guardRad = 3
+	}
+	if state.NumPlayers > 1 && !rs.isDryMap && state.Turn < unlockCutoffTurn && openRichRemote >= 3 && len(b.lockedHarvesters)+minMobileBees > len(ownBees) {
 		var releasable []arena.Coords
 		for pos := range b.lockedHarvesters {
 			bee := ownBeeMap[pos]
@@ -270,7 +326,7 @@ func (b *Bot) computeRoleState(
 				res = h.Resources
 			}
 			harvNow := harvesterShouldForage(pos, res, prevLockedHarv[pos])
-			if res >= 2 || harvNow || turnsUntilRegrow <= 5 || enemyBeeNear(pos, enemyBees, 3) {
+			if res >= 2 || harvNow || turnsUntilRegrow <= 5 || enemyBeeNear(pos, enemyBees, guardRad) {
 				continue
 			}
 			releasable = append(releasable, pos)
@@ -475,6 +531,7 @@ func (b *Bot) computeRoleState(
 	rs.ourProjected, rs.bestEnemyProjected, rs.winningPassiveRace, oppProjByOwner = b.evaluatePassiveRace(
 		state, playerID, ownBees, ownHives, enemyBees, enemyHives, hiveAdjFields, remoteAliveFields,
 	)
+	rs.dominantOpp = dominantOpponent(oppProjByOwner, 12.0)
 
 	// Helper: collect unassigned mobile empty bees.
 	unassignedEmpty := func() []beeInfo {
@@ -578,6 +635,31 @@ func (b *Bot) computeRoleState(
 			}
 		}
 
+		// Endgame final-drain unlock (T960-T1000): once no future regrowth tick can be banked
+		// from a locked Collector's remote patch and no adjacent courier is present to relay it,
+		// unlock the Collector in the last window so it harvests and walks the flower home before T1000!
+		if remTurns <= 45 {
+			for pos := range b.lockedCollectors {
+				depDist := lookupDist(distToDeposit, pos)
+				if depDist >= infDist || fieldRemainingRegrowthTicks(state, 0, depDist) > 0 {
+					continue
+				}
+				if !canCompleteHarvestCycle(state, 0, depDist) {
+					continue
+				}
+				hasAdjCourier := false
+				for _, n := range pos.Neighbours() {
+					if nb, ok := ownBeeMap[n]; ok && !nb.hasFlower && rs.roleByBee[n] == roleNone {
+						hasAdjCourier = true
+						break
+					}
+				}
+				if !hasAdjCourier && remTurns <= uint(depDist+6) {
+					delete(b.lockedCollectors, pos)
+				}
+			}
+		}
+
 		// Mark all locked Collectors as stationary (never move from their patch while alive!).
 		var lockedColList []arena.Coords
 		for pos := range b.lockedCollectors {
@@ -592,7 +674,10 @@ func (b *Bot) computeRoleState(
 		slices.SortFunc(lockedColList, compareCoords)
 
 		// Decide Hold vs. Tactical Harvest for locked Collectors.
-		if rs.winningPassiveRace || len(lockedColList) == 0 {
+		// In the final drain wave (remTurns <= 45, fieldRemainingRegrowthTicks == 0), ALWAYS harvest
+		// and convert remote flowers into banked score instead of holding them until GameOver!
+		finalDrainActive := remTurns <= 45 && fieldRemainingRegrowthTicks(state, 0, 0) == 0
+		if (rs.winningPassiveRace && !finalDrainActive) || len(lockedColList) == 0 {
 			clear(b.activeCollectors)
 			// Even while holding, if a locked Collector is already carrying a flower from a prior
 			// relay turn, let any adjacent empty friendly bee relieve it in Phase C!
@@ -1011,13 +1096,16 @@ func (b *Bot) computeRoleState(
 	// -------------------------------------------------------------------------
 	// 4. Enemy Hive Denial Squad (Blockers standing on/next to enemy hive patches).
 	// -------------------------------------------------------------------------
-	// Do NOT pull early-game boom bees on a cross-map march during T0..T120 while rich fields
-	// are still wide open; engage once our economy is established OR the map dries up.
+	// Do NOT pull early-game boom bees on a cross-map march during T0..T100 while rich fields
+	// are still wide open; engage once our economy is established, earlier against fast-expanding
+	// multi-hive ranchers (online archetype counter), or when the map dries up.
+	fastExpActive := pol.intel.hasFastExpander && pol.blockerBonus > 0
 	allowEnemyBlockers := state.NumPlayers > 1 && len(enemyHives) > 0 &&
 		(rs.isDryMap ||
-			(pol.is2P && len(ownBees) >= 11 && state.Turn >= 110) ||
-			(pol.isFFA && len(ownBees) >= 14 && state.Turn >= 150) ||
-			(richRemoteFields <= 4 && len(ownBees) >= 7 && state.Turn >= 110))
+			(pol.is2P && ((len(ownBees) >= 11 && state.Turn >= 110) || (fastExpActive && len(ownBees) >= 11 && state.Turn >= 100))) ||
+			(pol.is3P4P && ((len(ownBees) >= 14 && state.Turn >= 150) || (fastExpActive && len(ownBees) >= 13 && state.Turn >= 130))) ||
+			(pol.isCrowded5P6P && rs.isDryMap) ||
+			(!pol.isCrowded5P6P && richRemoteFields <= 4 && len(ownBees) >= 7 && state.Turn >= 110))
 	if allowEnemyBlockers {
 		type blockerSlot struct {
 			pos      arena.Coords
@@ -1027,7 +1115,7 @@ func (b *Bot) computeRoleState(
 		}
 		// Identify a clearly leading opponent in multi-player games (deterministic, requiring a real
 		// >= 12-flower lead over the next rival so blockers never ping-pong between tied opponents!).
-		leadingOpp := dominantOpponent(oppProjByOwner, 12.0)
+		leadingOpp := rs.dominantOpp
 
 		seenSlot := make(map[arena.Coords]bool)
 		var slots []blockerSlot
@@ -1035,7 +1123,10 @@ func (b *Bot) computeRoleState(
 			owner := b.mem.enemyHiveOwner[eh]
 			leaderBonus := 0.0
 			if pol.isFFA && owner >= 0 && owner == leadingOpp {
-				leaderBonus = 18.0
+				leaderBonus = 28.0
+			}
+			if fastExpActive && owner >= 0 && owner == pol.intel.fastExpanderID {
+				leaderBonus += 15.0
 			}
 			for _, n := range eh.Neighbours() {
 				if seenSlot[n] || !b.mem.isWalkable(n) || staticBlocked[n] || hiveAdjFieldSet[n] {
@@ -1089,12 +1180,18 @@ func (b *Bot) computeRoleState(
 		maxBlockers := min(2, max(1, (len(ownBees)-8)/4))
 		if rs.isDryMap {
 			if pol.is2P {
-				maxBlockers = min(4, max(1, len(ownBees)/5))
+				maxBlockers = min(4+pol.blockerBonus, max(1, len(ownBees)/5))
+			} else if pol.isCrowded5P6P {
+				maxBlockers = min(1, max(1, len(ownBees)/10))
 			} else {
-				maxBlockers = min(2, max(1, len(ownBees)/7))
+				maxBlockers = min(2+pol.blockerBonus, max(1, len(ownBees)/7))
 			}
+		} else if pol.isCrowded5P6P {
+			maxBlockers = 1
 		} else if pol.isFFA {
-			maxBlockers = min(2, maxBlockers)
+			maxBlockers = min(2+pol.blockerBonus, maxBlockers+pol.blockerBonus)
+		} else if pol.blockerBonus > 0 {
+			maxBlockers = min(3, maxBlockers+pol.blockerBonus)
 		}
 		// When we are BEHIND on a dry map and still need courier relays, cap blockers so we
 		// never starve our 2+ couriers needed to score remote patches!
@@ -1269,29 +1366,38 @@ func (b *Bot) computeRoleState(
 		}
 		spareForGuards := len(unassignedEmpty())
 		enemiesNearHarv := false
+		harvDefRad := 2
+		if pol.intel.hasStunAggro || pol.protectLead2P {
+			harvDefRad = 3
+		}
 		for hPos := range b.lockedHarvesters {
-			if enemyBeeNear(hPos, enemyBees, 2) {
+			if enemyBeeNear(hPos, enemyBees, harvDefRad) {
 				enemiesNearHarv = true
 				break
 			}
 		}
 		if rs.isDryMap {
 			// Occupy all open remote patches first, then put extra bees into the Bodyguard Ring
-			// (always allow up to 2 urgent bodyguards if an enemy is literally threatening a Harvester).
+			// (always allow up to 2+guardBonus urgent bodyguards if an enemy threatens a Harvester).
 			extra := max(0, spareForGuards-openRemoteCount)
-			if enemiesNearHarv && extra < 2 {
-				extra = min(2, spareForGuards)
+			minUrgent := 2 + pol.guardBonus
+			if enemiesNearHarv && extra < minUrgent {
+				extra = min(minUrgent, spareForGuards)
 			}
 			spareForGuards = extra
 		} else {
-			// Early/mid game: protect besieged Hive Harvesters with a real Bodyguard Ring once
-			// enemies swarm them after early boom; keep early game focused on expansion.
+			// Non-dry map: only commit a tight Bodyguard Ring when enemies actually threaten our
+			// Hive Harvesters so we NEVER starve remote-field harvesting!
 			if !enemiesNearHarv {
 				spareForGuards = 0
-			} else if state.Turn >= 180 {
-				spareForGuards = min(6, max(2, spareForGuards-4))
+			} else if state.Turn >= 200 || (pol.protectLead2P && remTurns <= 150) {
+				capGuards := min(4+pol.guardBonus, max(2, spareForGuards-5))
+				if richRemoteFields >= 8 {
+					capGuards = min(capGuards, 2+pol.guardBonus)
+				}
+				spareForGuards = max(0, capGuards)
 			} else {
-				spareForGuards = min(2, max(0, spareForGuards-4))
+				spareForGuards = min(2+pol.guardBonus, max(0, spareForGuards-5))
 			}
 		}
 
@@ -1444,23 +1550,38 @@ func (b *Bot) computeRoleState(
 	// -------------------------------------------------------------------------
 	// 7. Endgame Harassment (Spare bees with NO higher-priority harvesting,
 	//    guarding, collecting, or blocking task steal, delay, and body-block).
+	//    Activates on dry maps AND in the final 150 turns (T850-T1000) for bees
+	//    without a completable rich field harvest, targeting dominantOpponent in 3P+!
 	// -------------------------------------------------------------------------
-	if state.NumPlayers > 1 && (rs.isDryMap || (rs.isEndgame && richRemoteFields == 0 && len(frontiers) == 0)) {
+	finalEndgameHarass := remTurns <= 150 && (richRemoteFields == 0 || remTurns <= 45)
+	if state.NumPlayers > 1 && (rs.isDryMap || (rs.isEndgame && richRemoteFields == 0 && len(frontiers) == 0) || finalEndgameHarass) {
 		avail := unassignedEmpty()
 		if len(avail) > 0 {
-			// Build list of harassment targets: carrying enemies first, then enemy bees heading to
-			// enemy hives, then open enemy hive deposit hexes.
-			var enemyCarriers []arena.Coords
-			var enemyEmpty []arena.Coords
+			// Build list of harassment targets: carrying enemies first (prioritizing dominantOpponent
+			// in 3P-6P FFA!), then enemy bees heading to enemy hives, then open enemy hive deposit hexes.
+			var enemyCarriers []enemyBeeInfo
+			var enemyEmpty []enemyBeeInfo
 			for _, eb := range enemyBees {
 				if eb.hasFlower {
-					enemyCarriers = append(enemyCarriers, eb.pos)
+					enemyCarriers = append(enemyCarriers, eb)
 				} else {
-					enemyEmpty = append(enemyEmpty, eb.pos)
+					enemyEmpty = append(enemyEmpty, eb)
 				}
 			}
-			slices.SortFunc(enemyCarriers, compareCoords)
-			slices.SortFunc(enemyEmpty, compareCoords)
+			slices.SortFunc(enemyCarriers, func(a, b enemyBeeInfo) int {
+				if pol.isFFA && rs.dominantOpp >= 0 {
+					aDom := a.player == rs.dominantOpp
+					bDom := b.player == rs.dominantOpp
+					if aDom != bDom {
+						if aDom {
+							return -1
+						}
+						return 1
+					}
+				}
+				return compareCoords(a.pos, b.pos)
+			})
+			slices.SortFunc(enemyEmpty, func(a, b enemyBeeInfo) int { return compareCoords(a.pos, b.pos) })
 
 			carrierHunters := make(map[arena.Coords]int)
 			usedHarassGoal := make(map[arena.Coords]bool)
@@ -1474,6 +1595,29 @@ func (b *Bot) computeRoleState(
 						continue
 					}
 				}
+				// In the T850-T1000 window when rich remote fields still exist, only divert bees
+				// to harassment if they cannot reach & bank a nearby rich field before MaxTurns.
+				if !rs.isDryMap && richRemoteFields > 0 {
+					hasNearbyCompletableRich := false
+					for _, rf := range remoteAliveFields {
+						if occupied[rf] || isAdjacentToCoords(rf, enemyHives) {
+							continue
+						}
+						kh := b.mem.known[rf]
+						if kh.resources < 2 {
+							continue
+						}
+						dBee := bee.pos.Distance(rf)
+						dDep := lookupDist(distToDeposit, rf)
+						if dBee <= 6 && canCompleteHarvestCycle(state, dBee, dDep) {
+							hasNearbyCompletableRich = true
+							break
+						}
+					}
+					if hasNearbyCompletableRich {
+						continue
+					}
+				}
 				// First check immediate adjacent steal (Phase C) or enemy carrier/harvester disruption!
 				bestStealDir := arena.Direction("")
 				bestStealScore := -math.MaxFloat64
@@ -1484,6 +1628,12 @@ func (b *Bot) computeRoleState(
 						sc := 160.0 - float64(phaseCTargetCount[nb])*35.0
 						if isAdjacentToCoords(nb, enemyHives) {
 							sc += 45.0
+						}
+						if remTurns <= 45 {
+							sc += 35.0
+						}
+						if pol.isFFA && rs.dominantOpp >= 0 && eb.player == rs.dominantOpp {
+							sc += 40.0
 						}
 						if sc > bestStealScore {
 							bestStealScore = sc
@@ -1510,21 +1660,28 @@ func (b *Bot) computeRoleState(
 
 				// Hunt visible enemy carriers (body-block & intercept on path to enemy hive!).
 				if len(enemyCarriers) > 0 {
-					bestD := infDist
+					bestScore := -math.MaxFloat64
 					var bestGoal arena.Coords
 					var bestEC arena.Coords
 					found := false
 					for _, ec := range enemyCarriers {
-						if carrierHunters[ec] >= 3 {
+						if carrierHunters[ec.pos] >= 3 {
 							continue
 						}
-						ig := pickInterceptGoal(state, ec, enemyHives, b.mem, staticBlocked, distToDeposit, enemyBees)
+						ig := pickInterceptGoal(state, ec.pos, enemyHives, b.mem, staticBlocked, distToDeposit, enemyBees)
 						d := bee.pos.Distance(ig)
-						if !found || d < bestD || (d == bestD && compareCoords(ec, bestEC) < 0) {
+						sc := -float64(d) * 3.0
+						if pol.isFFA && rs.dominantOpp >= 0 && ec.player == rs.dominantOpp {
+							sc += 9.0
+						}
+						if remTurns <= 45 && isAdjacentToCoords(ig, enemyHives) {
+							sc += 5.0
+						}
+						if !found || sc > bestScore || (sc == bestScore && compareCoords(ec.pos, bestEC) < 0) {
 							found = true
-							bestD = d
+							bestScore = sc
 							bestGoal = ig
-							bestEC = ec
+							bestEC = ec.pos
 						}
 					}
 					if found {
@@ -1542,8 +1699,11 @@ func (b *Bot) computeRoleState(
 					var bestGoal arena.Coords
 					found := false
 					for _, ee := range enemyEmpty {
+						if pol.isFFA && rs.dominantOpp >= 0 && ee.player != rs.dominantOpp && remTurns > 45 {
+							continue
+						}
 						// Prefer blocking the hive-facing side of active enemy bees without stacking on one tile.
-						goal := pickInterceptGoal(state, ee, enemyHives, b.mem, staticBlocked, distToDeposit, enemyBees)
+						goal := pickInterceptGoal(state, ee.pos, enemyHives, b.mem, staticBlocked, distToDeposit, enemyBees)
 						if usedHarassGoal[goal] {
 							continue
 						}
@@ -1565,13 +1725,13 @@ func (b *Bot) computeRoleState(
 				// If no enemy bees are in FOV, patrol toward enemy hives (biasing toward a clearly
 				// leading opponent in 3P+ FFA so harassers disrupt the leader's final deliveries!).
 				if len(enemyHives) > 0 {
-					leadingOpp := dominantOpponent(oppProjByOwner, 12.0)
+					leadingOpp := rs.dominantOpp
 					bestScore := -math.MaxFloat64
 					var bestEH arena.Coords
 					for _, eh := range enemyHives {
 						sc := -float64(bee.pos.Distance(eh))
 						if pol.isFFA && leadingOpp >= 0 && b.mem.enemyHiveOwner[eh] == leadingOpp {
-							sc += 5.0
+							sc += 8.0
 						}
 						if sc > bestScore || (sc == bestScore && compareCoords(eh, bestEH) < 0) {
 							bestScore = sc

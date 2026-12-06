@@ -22,6 +22,51 @@ type prevEnemyCarry struct {
 	nearHive bool
 }
 
+// ownTurnPlan records an unambiguous own-bee action from the previous turn so mapMemory
+// can detect enemy stuns and flower steals directly from consecutive FOV GameState diffs.
+type ownTurnPlan struct {
+	pos       arena.Coords
+	dest      arena.Coords
+	orderType arena.OrderType
+	hadFlower bool
+	adjOwnHv  bool
+}
+
+// opponentProfile captures live observable behavioral telemetry for a single opponent
+// derived strictly from FOV state diffs (no hardcoded names).
+type opponentProfile struct {
+	playerID       int
+	peakBees       int
+	lastBees       int
+	peakHives      int
+	firstHive2Turn uint
+	beeTurns       int
+	stunsOnUs      int
+	stealsOnUs     int
+	harassContacts int
+	aggressionRate float64
+	beeGrowthRate  float64
+	expansionRate  float64
+	isStunAggro    bool
+	isSwarmBoomer  bool
+	isFastExpander bool
+	isPassiveLean  bool
+}
+
+// lobbyIntel summarizes live opponent archetypes observed in the current match.
+type lobbyIntel struct {
+	perOpp            map[int]opponentProfile
+	hasSwarmBoomer    bool
+	hasStunAggro      bool
+	hasFastExpander   bool
+	allPassiveLean    bool
+	fastExpanderID    int
+	maxAggressionRate float64
+	maxBeeGrowthRate  float64
+	maxOppHives       int
+	maxOppBees        int
+}
+
 // mapMemory maintains persistent knowledge of discovered hexes, verified seed/symmetry-reconstructed
 // full-map terrain, conservative simulated out-of-FOV flower regrowth, permanent enemy hive locations
 // with ownership, opponent score estimates, recent enemy bee activity, and proven off-map coordinates.
@@ -36,6 +81,16 @@ type mapMemory struct {
 	enemyDepositsEst  map[int]int
 	enemyPeakHives    map[int]int
 	prevEnemyCarriers map[arena.Coords]prevEnemyCarry
+
+	// Online opponent behavioral telemetry (derived strictly from FOV state diffs).
+	enemyObservedBeeTurns map[int]int
+	enemyStunsOnUs        map[int]int
+	enemyStealsOnUs       map[int]int
+	enemyHarassContacts   map[int]int
+	enemyFirstHive2Turn   map[int]uint
+	enemyLastBeeCount     map[int]int
+	prevEnemyBees         map[arena.Coords]int
+	prevOwnPlans          []ownTurnPlan
 
 	// Early-round seed reconstruction & symmetry state.
 	pendingMapNames []string
@@ -61,9 +116,16 @@ func newMapMemory() *mapMemory {
 		enemyActivity:     make(map[arena.Coords]uint, 32),
 		observedEnemyBees: make(map[int]int, 6),
 		observedEnemyWall: make(map[arena.Coords]int, 32),
-		enemyDepositsEst:  make(map[int]int, 6),
-		enemyPeakHives:    make(map[int]int, 6),
-		prevEnemyCarriers: make(map[arena.Coords]prevEnemyCarry, 16),
+		enemyDepositsEst:      make(map[int]int, 6),
+		enemyPeakHives:        make(map[int]int, 6),
+		prevEnemyCarriers:     make(map[arena.Coords]prevEnemyCarry, 16),
+		enemyObservedBeeTurns: make(map[int]int, 6),
+		enemyStunsOnUs:        make(map[int]int, 6),
+		enemyStealsOnUs:       make(map[int]int, 6),
+		enemyHarassContacts:   make(map[int]int, 6),
+		enemyFirstHive2Turn:   make(map[int]uint, 6),
+		enemyLastBeeCount:     make(map[int]int, 6),
+		prevEnemyBees:         make(map[arena.Coords]int, 32),
 	}
 }
 
@@ -78,6 +140,14 @@ func (m *mapMemory) reset() {
 	clear(m.enemyDepositsEst)
 	clear(m.enemyPeakHives)
 	clear(m.prevEnemyCarriers)
+	clear(m.enemyObservedBeeTurns)
+	clear(m.enemyStunsOnUs)
+	clear(m.enemyStealsOnUs)
+	clear(m.enemyHarassContacts)
+	clear(m.enemyFirstHive2Turn)
+	clear(m.enemyLastBeeCount)
+	clear(m.prevEnemyBees)
+	m.prevOwnPlans = nil
 	m.seedAttempted = false
 	m.seedVerified = false
 	m.seedMap = nil
@@ -134,9 +204,12 @@ func (m *mapMemory) UpdateWithContext(ctx context.Context, state *arena.GameStat
 	}
 
 	var ownEntities []arena.Coords
+	var ownHivePos []arena.Coords
+	var ownCarrierPos []arena.Coords
 	seenEnemyBeesThisTurn := make(map[int]int, 6)
 	seenEnemyHivesByOwner := make(map[int]int, 6)
 	curEnemyCarriers := make(map[arena.Coords]prevEnemyCarry, 16)
+	curEnemyBees := make(map[arena.Coords]int, 32)
 	symContradiction := false
 
 	// Capture starting hive & bees on Turn 0 (or earliest observed turn) for symmetry verification.
@@ -178,12 +251,18 @@ func (m *mapMemory) UpdateWithContext(ctx context.Context, state *arena.GameStat
 		if h.Entity != nil {
 			if h.Entity.Player == playerID {
 				ownEntities = append(ownEntities, pos)
+				if h.Entity.Type == arena.EntityHive {
+					ownHivePos = append(ownHivePos, pos)
+				} else if h.Entity.Type == arena.EntityBee && h.Entity.HasFlower {
+					ownCarrierPos = append(ownCarrierPos, pos)
+				}
 			} else if h.Entity.Type == arena.EntityHive {
 				m.enemyHives[pos] = true
 				m.enemyHiveOwner[pos] = h.Entity.Player
 			} else if h.Entity.Type == arena.EntityBee {
 				m.enemyActivity[pos] = state.Turn
 				seenEnemyBeesThisTurn[h.Entity.Player]++
+				curEnemyBees[pos] = h.Entity.Player
 				if h.Entity.HasFlower {
 					nearHive := false
 					for _, n := range pos.Neighbours() {
@@ -200,6 +279,104 @@ func (m *mapMemory) UpdateWithContext(ctx context.Context, state *arena.GameStat
 			}
 		}
 	}
+
+	// Online opponent aggression tracking: detect enemy steals & stuns from consecutive turn diffs,
+	// plus count live enemy bee-turns and pressure contacts around our hives/carriers.
+	if m.initialized && state.Turn == m.lastTurn+1 && len(m.prevOwnPlans) > 0 && len(m.prevEnemyBees) > 0 {
+		for _, pl := range m.prevOwnPlans {
+			// Find distinct enemy players who had a bee directly adjacent to pl.pos on lastTurn.
+			var adjOpps [6]int
+			adjCnt := 0
+			for _, n := range pl.pos.Neighbours() {
+				if ep, ok := m.prevEnemyBees[n]; ok {
+					dup := false
+					for k := 0; k < adjCnt; k++ {
+						if adjOpps[k] == ep {
+							dup = true
+							break
+						}
+					}
+					if !dup && adjCnt < len(adjOpps) {
+						adjOpps[adjCnt] = ep
+						adjCnt++
+					}
+				}
+			}
+			if adjCnt == 0 {
+				continue
+			}
+
+			// Detect flower steal: our non-hive-adjacent carrier lost its flower this turn.
+			if pl.hadFlower && !pl.adjOwnHv {
+				checkPos := pl.pos
+				if pl.orderType == arena.OrderMove {
+					if dh := state.Hexes[pl.dest]; dh != nil && dh.Entity != nil &&
+						dh.Entity.Player == playerID && dh.Entity.Type == arena.EntityBee {
+						checkPos = pl.dest
+					}
+				}
+				if ch := state.Hexes[checkPos]; ch != nil && ch.Entity != nil &&
+					ch.Entity.Player == playerID && ch.Entity.Type == arena.EntityBee && !ch.Entity.HasFlower {
+					// Prefer attributing steal to an adjacent enemy that now carries a flower.
+					attributed := false
+					for _, n := range pl.pos.Neighbours() {
+						if ep, ok := m.prevEnemyBees[n]; ok {
+							if nh := state.Hexes[n]; nh != nil && nh.Entity != nil &&
+								nh.Entity.Player == ep && nh.Entity.Type == arena.EntityBee && nh.Entity.HasFlower {
+								m.enemyStealsOnUs[ep]++
+								attributed = true
+								break
+							}
+						}
+					}
+					if !attributed {
+						m.enemyStealsOnUs[adjOpps[0]]++
+					}
+					continue
+				}
+			}
+
+			// Detect stun: our unambiguous MOVE into an empty hex or FORAGE on an alive field failed
+			// with our bee staying at pl.pos and unchanged carry state while dest remained unoccupied.
+			if ch := state.Hexes[pl.pos]; ch != nil && ch.Entity != nil &&
+				ch.Entity.Player == playerID && ch.Entity.Type == arena.EntityBee && ch.Entity.HasFlower == pl.hadFlower {
+				stunned := false
+				if pl.orderType == arena.OrderMove {
+					if dh := state.Hexes[pl.dest]; dh != nil && dh.Terrain.IsWalkable() && dh.Entity == nil {
+						stunned = true
+					}
+				} else if pl.orderType == arena.OrderForage && !pl.hadFlower && ch.Terrain == arena.TerrainField && ch.Resources > 0 {
+					stunned = true
+				}
+				if stunned {
+					m.enemyStunsOnUs[adjOpps[0]]++
+				}
+			}
+		}
+	}
+	for pos, ep := range curEnemyBees {
+		m.enemyObservedBeeTurns[ep]++
+		pressured := false
+		for _, hv := range ownHivePos {
+			if pos.Distance(hv) <= 2 {
+				pressured = true
+				break
+			}
+		}
+		if !pressured {
+			for _, cp := range ownCarrierPos {
+				if pos.Distance(cp) <= 1 {
+					pressured = true
+					break
+				}
+			}
+		}
+		if pressured {
+			m.enemyHarassContacts[ep]++
+		}
+	}
+	m.prevEnemyBees = curEnemyBees
+	m.prevOwnPlans = nil
 
 	// Track enemy deposits: if an enemy bee carrying a flower adjacent to its hive last turn
 	// is observed empty at the same hex this turn, credit an observed deposit.
@@ -218,6 +395,7 @@ func (m *mapMemory) UpdateWithContext(ctx context.Context, state *arena.GameStat
 	m.prevEnemyCarriers = curEnemyCarriers
 
 	for oppID, cnt := range seenEnemyBeesThisTurn {
+		m.enemyLastBeeCount[oppID] = cnt
 		if cnt > m.observedEnemyBees[oppID] {
 			m.observedEnemyBees[oppID] = cnt
 		}
@@ -228,6 +406,9 @@ func (m *mapMemory) UpdateWithContext(ctx context.Context, state *arena.GameStat
 		}
 	}
 	for oppID, cnt := range seenEnemyHivesByOwner {
+		if cnt >= 2 && m.enemyFirstHive2Turn[oppID] == 0 {
+			m.enemyFirstHive2Turn[oppID] = state.Turn
+		}
 		if cnt > m.enemyPeakHives[oppID] {
 			m.enemyPeakHives[oppID] = cnt
 		}
@@ -945,6 +1126,9 @@ func (m *mapMemory) estimatedFieldsPerPlayer(state *arena.GameState, aliveFields
 		return obsFPP
 	}
 	baseR := officialBaseRadius(state.NumPlayers)
+	if baseR < 5 && state.NumPlayers == 5 {
+		baseR = 12
+	}
 	if baseR < 5 {
 		return obsFPP
 	}
@@ -1069,6 +1253,163 @@ func (m *mapMemory) maxObservedEnemyBees() int {
 		}
 	}
 	return best
+}
+
+// recordOwnTurnPlans snapshots our own submitted MOVE/FORAGE orders and carrier positions
+// so the next turn's UpdateWithContext can detect enemy stuns and steals strictly from FOV diffs.
+func (m *mapMemory) recordOwnTurnPlans(state *arena.GameState, playerID int, orders []*arena.Order, ownHives []arena.Coords) {
+	if m == nil || state == nil {
+		return
+	}
+	planByPos := make(map[arena.Coords]ownTurnPlan, len(orders))
+	for _, o := range orders {
+		if o == nil || o.Player != playerID {
+			continue
+		}
+		if o.Type != arena.OrderMove && o.Type != arena.OrderForage {
+			continue
+		}
+		h := state.Hexes[o.Coords]
+		if h == nil || h.Entity == nil || h.Entity.Player != playerID || h.Entity.Type != arena.EntityBee {
+			continue
+		}
+		dest := o.Coords
+		if o.Type == arena.OrderMove {
+			dest = o.Coords.Neighbour(o.Direction)
+		}
+		planByPos[o.Coords] = ownTurnPlan{
+			pos:       o.Coords,
+			dest:      dest,
+			orderType: o.Type,
+			hadFlower: h.Entity.HasFlower,
+			adjOwnHv:  isAdjacentToCoords(o.Coords, ownHives),
+		}
+	}
+	// Also capture stationary non-hive-adjacent carriers so steals on idle/blocked carriers are observed.
+	for pos, h := range state.Hexes {
+		if h == nil || h.Entity == nil || h.Entity.Player != playerID || h.Entity.Type != arena.EntityBee || !h.Entity.HasFlower {
+			continue
+		}
+		if _, exists := planByPos[pos]; exists {
+			continue
+		}
+		planByPos[pos] = ownTurnPlan{
+			pos:       pos,
+			dest:      pos,
+			orderType: "",
+			hadFlower: true,
+			adjOwnHv:  isAdjacentToCoords(pos, ownHives),
+		}
+	}
+	plans := make([]ownTurnPlan, 0, len(planByPos))
+	for _, pl := range planByPos {
+		plans = append(plans, pl)
+	}
+	slices.SortFunc(plans, func(a, b ownTurnPlan) int { return compareCoords(a.pos, b.pos) })
+	m.prevOwnPlans = plans
+}
+
+// summarizeOpponents computes live behavioral archetype metrics per opponent strictly from
+// FOV observations (aggression rate, expansion rate, bee growth rate) with zero hardcoded names.
+func (m *mapMemory) summarizeOpponents(state *arena.GameState, playerID int) lobbyIntel {
+	intel := lobbyIntel{
+		perOpp:         make(map[int]opponentProfile, max(1, state.NumPlayers-1)),
+		fastExpanderID: -1,
+	}
+	if m == nil || state == nil || state.NumPlayers <= 1 {
+		return intel
+	}
+	turn := float64(max(uint(1), state.Turn))
+	observedAny := false
+	allPassive := state.Turn >= 140
+	bestExpHives := 0
+
+	for p := range state.NumPlayers {
+		if p == playerID {
+			continue
+		}
+		peakBees := m.observedEnemyBees[p]
+		lastBees := m.enemyLastBeeCount[p]
+		peakHives := m.enemyPeakHives[p]
+		if peakHives == 0 {
+			peakHives = 1
+		}
+		beeTurns := m.enemyObservedBeeTurns[p]
+		stuns := m.enemyStunsOnUs[p]
+		steals := m.enemyStealsOnUs[p]
+		contacts := m.enemyHarassContacts[p]
+		firstH2 := m.enemyFirstHive2Turn[p]
+
+		denom := max(12.0, float64(beeTurns))
+		aggr := (1.2*float64(stuns) + 2.2*float64(steals) + 0.12*float64(contacts)) / denom
+		beeGrowth := float64(max(0, peakBees-3)) / max(1.0, turn/40.0)
+		expRate := float64(max(0, peakHives-1)) / max(1.0, turn/60.0)
+
+		isStunAggro := (stuns+steals >= 5 && aggr >= 0.22) || (beeTurns >= 45 && aggr >= 0.25)
+		isSwarmBoomer := (state.Turn >= 60 && peakBees >= 14 && beeGrowth >= 3.8) ||
+			(state.Turn >= 110 && peakBees >= 22 && beeGrowth >= 3.2) ||
+			peakBees >= 30
+		isFastExpander := (peakHives >= 2 && firstH2 > 0 && firstH2 <= 48) ||
+			(state.Turn >= 75 && state.Turn <= 125 && peakHives >= 3) ||
+			(state.Turn >= 110 && peakHives >= 5)
+		isPassiveLean := state.Turn >= 150 && peakBees > 0 && peakBees <= 10 && peakHives <= 2 && aggr < 0.05
+
+		prof := opponentProfile{
+			playerID:       p,
+			peakBees:       peakBees,
+			lastBees:       lastBees,
+			peakHives:      peakHives,
+			firstHive2Turn: firstH2,
+			beeTurns:       beeTurns,
+			stunsOnUs:      stuns,
+			stealsOnUs:     steals,
+			harassContacts: contacts,
+			aggressionRate: aggr,
+			beeGrowthRate:  beeGrowth,
+			expansionRate:  expRate,
+			isStunAggro:    isStunAggro,
+			isSwarmBoomer:  isSwarmBoomer,
+			isFastExpander: isFastExpander,
+			isPassiveLean:  isPassiveLean,
+		}
+		intel.perOpp[p] = prof
+
+		if peakBees > 0 || beeTurns > 0 {
+			observedAny = true
+			if !isPassiveLean {
+				allPassive = false
+			}
+		} else {
+			allPassive = false
+		}
+		if isSwarmBoomer {
+			intel.hasSwarmBoomer = true
+		}
+		if isStunAggro {
+			intel.hasStunAggro = true
+		}
+		if isFastExpander {
+			intel.hasFastExpander = true
+			if peakHives > bestExpHives || (peakHives == bestExpHives && (intel.fastExpanderID < 0 || p < intel.fastExpanderID)) {
+				bestExpHives = peakHives
+				intel.fastExpanderID = p
+			}
+		}
+		if aggr > intel.maxAggressionRate {
+			intel.maxAggressionRate = aggr
+		}
+		if beeGrowth > intel.maxBeeGrowthRate {
+			intel.maxBeeGrowthRate = beeGrowth
+		}
+		if peakHives > intel.maxOppHives {
+			intel.maxOppHives = peakHives
+		}
+		if peakBees > intel.maxOppBees {
+			intel.maxOppBees = peakBees
+		}
+	}
+	intel.allPassiveLean = observedAny && allPassive
+	return intel
 }
 
 func compareCoords(a, b arena.Coords) int {
