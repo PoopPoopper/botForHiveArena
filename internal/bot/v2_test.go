@@ -105,13 +105,13 @@ func TestV2OptimalHivePlacementOnFieldBlobAndChokeSafety(t *testing.T) {
 		// 5 adjacent alive FIELDs! Building ON (4,12) sacrifices 1 field to gain 5 hive-adjacent
 		// fields (net +4 permanent 0.5-fl/turn slots) and MUST be executed immediately.
 		hexes := map[arena.Coords]*arena.Hex{
-			{Row: 4, Col: 0}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 0}},
-			{Row: 4, Col: 2}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
-			{Row: 3, Col: 1}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
-			{Row: 5, Col: 1}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
-			{Row: 4, Col: 4}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
-			{Row: 4, Col: 6}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
-			{Row: 4, Col: 8}: {Terrain: arena.TerrainEmpty},
+			{Row: 4, Col: 0}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 0}},
+			{Row: 4, Col: 2}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 3, Col: 1}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 5, Col: 1}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 4}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 6}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 8}:  {Terrain: arena.TerrainEmpty},
 			{Row: 4, Col: 10}: {Terrain: arena.TerrainField, Resources: 8},
 			// Dense 6-hex flower cluster centered on (4,12):
 			{Row: 4, Col: 12}: {Terrain: arena.TerrainField, Resources: 6, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
@@ -209,11 +209,11 @@ func TestV2StrictThreePhaseActionOrdering(t *testing.T) {
 		PlayerResources: []uint{10, 80}, // Behind in score -> Collector activates tactical relay!
 		Hexes: map[arena.Coords]*arena.Hex{
 			// Own hive + stationary Hive Harvester (Phase C4).
-			{Row: 4, Col: 0}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 0}},
-			{Row: 4, Col: 2}: {Terrain: arena.TerrainField, Resources: 6, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
-			{Row: 4, Col: 4}: {Terrain: arena.TerrainEmpty},
-			{Row: 4, Col: 6}: {Terrain: arena.TerrainEmpty},
-			{Row: 4, Col: 8}: {Terrain: arena.TerrainEmpty},
+			{Row: 4, Col: 0}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 0}},
+			{Row: 4, Col: 2}:  {Terrain: arena.TerrainField, Resources: 6, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 4}:  {Terrain: arena.TerrainEmpty},
+			{Row: 4, Col: 6}:  {Terrain: arena.TerrainEmpty},
+			{Row: 4, Col: 8}:  {Terrain: arena.TerrainEmpty},
 			{Row: 4, Col: 10}: {Terrain: arena.TerrainEmpty},
 			// Active remote Collector at (4,12) + 2 adjacent couriers + adjacent enemy + Phase B escort at (4,16)!
 			{Row: 4, Col: 12}: {Terrain: arena.TerrainField, Resources: 6, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
@@ -238,15 +238,15 @@ func TestV2StrictThreePhaseActionOrdering(t *testing.T) {
 			{Row: 1, Col: 15}: {Terrain: arena.TerrainField, Resources: 8},
 			{Row: 1, Col: 17}: {Terrain: arena.TerrainField, Resources: 8},
 			// Bridge connecting Row 8 to Row 4 so (8,0) has connected shortest paths.
-			{Row: 5, Col: 1}:  {Terrain: arena.TerrainEmpty},
-			{Row: 6, Col: 0}:  {Terrain: arena.TerrainEmpty},
-			{Row: 7, Col: 1}:  {Terrain: arena.TerrainEmpty},
+			{Row: 5, Col: 1}: {Terrain: arena.TerrainEmpty},
+			{Row: 6, Col: 0}: {Terrain: arena.TerrainEmpty},
+			{Row: 7, Col: 1}: {Terrain: arena.TerrainEmpty},
 			// Phase A mobile bee at (8,0) moving in Phase A (blocker/harasser).
-			{Row: 8, Col: 0}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
-			{Row: 8, Col: 2}:  {Terrain: arena.TerrainEmpty},
-			{Row: 8, Col: 4}:  {Terrain: arena.TerrainEmpty},
-			{Row: 8, Col: 6}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 1, HasFlower: true}},
-			{Row: 8, Col: 8}:  {Terrain: arena.TerrainEmpty},
+			{Row: 8, Col: 0}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 8, Col: 2}: {Terrain: arena.TerrainEmpty},
+			{Row: 8, Col: 4}: {Terrain: arena.TerrainEmpty},
+			{Row: 8, Col: 6}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 1, HasFlower: true}},
+			{Row: 8, Col: 8}: {Terrain: arena.TerrainEmpty},
 			// Phase C2 steal bee at (8,10) next to carrying enemy at (8,12).
 			{Row: 8, Col: 10}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
 			{Row: 8, Col: 12}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 1, HasFlower: true}},
@@ -973,12 +973,12 @@ func TestV210UniqueTargetsAndSameTurnPhaseAMoveToPhaseCRelay(t *testing.T) {
 		// Idle harvester at (4,2) should emit a Phase C1 relay-take ATTACK E onto (4,4) AFTER (4,6)'s MOVE!
 		b := New()
 		hexes := map[arena.Coords]*arena.Hex{
-			{Row: 4, Col: 0}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 0}},
-			{Row: 4, Col: 2}: {Terrain: arena.TerrainField, Resources: 1, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
-			{Row: 4, Col: 4}: {Terrain: arena.TerrainEmpty},
-			{Row: 4, Col: 6}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0, HasFlower: true}},
-			{Row: 3, Col: 1}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
-			{Row: 5, Col: 1}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 0}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 0}},
+			{Row: 4, Col: 2}:  {Terrain: arena.TerrainField, Resources: 1, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 4, Col: 4}:  {Terrain: arena.TerrainEmpty},
+			{Row: 4, Col: 6}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0, HasFlower: true}},
+			{Row: 3, Col: 1}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
+			{Row: 5, Col: 1}:  {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityBee, Player: 0}},
 			{Row: 4, Col: 14}: {Terrain: arena.TerrainEmpty, Entity: &arena.Entity{Type: arena.EntityHive, Player: 1}},
 		}
 		b.lockedHarvesters[arena.Coords{Row: 4, Col: 2}] = true
